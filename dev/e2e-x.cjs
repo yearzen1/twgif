@@ -170,6 +170,8 @@ async function rightClickGifAndWait(page, index, label) {
     window.GM_getValue = (k, d) => (k in store ? store[k] : d);
     window.GM_setValue = (k, v) => { store[k] = v; };
     window.GM_registerMenuCommand = () => {};
+    window.__clipCalls = [];
+    window.GM_setClipboard = (data, info) => { window.__clipCalls.push({ data, info }); };
     window.__gmUrls = [];
     window.GM_xmlhttpRequest = function (o) {
       window.__gmUrls.push(o.url);
@@ -392,8 +394,20 @@ async function rightClickGifAndWait(page, index, label) {
   await page.waitForTimeout(500);
   const finalToast = await readToast(page, '[data-twgif-job]');
   console.log('final toast:', JSON.stringify(finalToast));
-  assert(finalToast && finalToast.label === '已保存 tctm52_2133203457381384649.gif', '完成 toast 文案应正确');
+  assert(finalToast && finalToast.label === '已保存 tctm52_2133203457381384649.gif · 已复制', '完成 toast 文案应正确');
   assert(finalToast.mode === 'hidden' && finalToast.trackDisplay === 'none', '完成后进度条应隐藏');
+
+  const clipX = await page.evaluate(() => {
+    const calls = window.__clipCalls || [];
+    const c = calls[calls.length - 1];
+    if (!c) return null;
+    const m = String(c.data).match(/^<img\s+src="data:image\/gif;base64,([^"]+)"/);
+    return { count: calls.length, info: c.info, b64: m ? m[1] : null };
+  });
+  console.log('clipboard call:', JSON.stringify({ count: clipX && clipX.count, info: clipX && clipX.info, b64Len: clipX && clipX.b64 && clipX.b64.length }));
+  assert(clipX && clipX.info === 'html' && clipX.b64, '真实页面完成后应把 GIF 以 HTML data URL 写入剪贴板');
+  assert(Buffer.from(clipX.b64, 'base64').equals(fs.readFileSync(outX)),
+    '真实页面剪贴板 HTML 内嵌的 GIF 应与下载文件逐字节一致');
 
   const toastLog = await page.evaluate(() => {
     clearInterval(window.__toastRec);

@@ -103,6 +103,8 @@ async function rightClickQuotedGifAndWait(page) {
     window.GM_getValue = (k, d) => (k in store ? store[k] : d);
     window.GM_setValue = (k, v) => { store[k] = v; };
     window.GM_registerMenuCommand = () => {};
+    window.__clipCalls = [];
+    window.GM_setClipboard = (data, info) => { window.__clipCalls.push({ data, info }); };
     window.GM_xmlhttpRequest = function (o) {
       window.__gmFetch(o.url).then(env => {
         if (env.error) { if (o.onerror) o.onerror(new Error(env.error)); return; }
@@ -211,7 +213,17 @@ async function rightClickQuotedGifAndWait(page) {
     return t ? t.innerText.replace(/\n+/g, ' | ') : '';
   });
   console.log('final toast:', toast);
-  assert(toast.includes(`已保存 ${QUOTED_AUTHOR}_${QUOTED_ID}.gif`), '完成 toast 应显示被引用推文文件名，实际: ' + toast);
+  assert(toast.includes(`已保存 ${QUOTED_AUTHOR}_${QUOTED_ID}.gif · 已复制`), '完成 toast 应显示被引用推文文件名与已复制标记，实际: ' + toast);
+  const clipQ = await page.evaluate(() => {
+    const calls = window.__clipCalls || [];
+    const c = calls[calls.length - 1];
+    if (!c) return null;
+    const m = String(c.data).match(/^<img\s+src="data:image\/gif;base64,([^"]+)"/);
+    return { info: c.info, b64: m ? m[1] : null };
+  });
+  assert(clipQ && clipQ.info === 'html' && clipQ.b64 &&
+    Buffer.from(clipQ.b64, 'base64').equals(fs.readFileSync(out)),
+    '引用推文完成后剪贴板 HTML 内嵌 GIF 应与下载文件逐字节一致');
 
   const gif = parseGif(fs.readFileSync(out));
   console.log('gif:', JSON.stringify({ width: gif.width, height: gif.height, frames: gif.frames.length }));

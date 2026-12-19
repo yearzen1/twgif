@@ -86,10 +86,29 @@
     window.__errors = [];
     window.addEventListener('error', e => window.__errors.push(String(e.message)));
 
-    const store = {};
+    // 用 sessionStorage 持久化，页内重载后仍能验证配置开关
+    const store = JSON.parse(sessionStorage.getItem('__gmStore') || '{}');
+    window.__store = store;
     window.GM_getValue = (k, d) => (k in store ? store[k] : d);
-    window.GM_setValue = (k, v) => { store[k] = v; };
-    window.GM_registerMenuCommand = (name) => { window.__log('menu:', name); };
+    window.GM_setValue = (k, v) => {
+      store[k] = v;
+      sessionStorage.setItem('__gmStore', JSON.stringify(store));
+    };
+    window.__menuCommands = {};
+    window.GM_registerMenuCommand = (name, fn) => {
+      window.__menuCommands[name] = fn;
+      window.__log('menu:', name);
+    };
+    window.__alerts = [];
+    window.alert = msg => { window.__alerts.push(String(msg)); };
+
+    // 路线0：模拟 Tampermonkey 的 GM_setClipboard（可拦截记录 / 模拟失败）
+    window.__clipCalls = [];
+    window.__clipShouldThrow = false;
+    window.GM_setClipboard = (data, info) => {
+      if (window.__clipShouldThrow) throw new Error('clipboard denied');
+      window.__clipCalls.push({ data, info });
+    };
 
     // 真实 Tampermonkey 的 GM_xmlhttpRequest 不走页面 CORS；
     // harness 里统一走本地 /__gm 代理模拟这一点（curl + 系统代理）。

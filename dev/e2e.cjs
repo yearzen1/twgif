@@ -138,9 +138,19 @@ const readToast = (page, sel = '#twgif-toast') => page.evaluate((selector) => {
     trackBg: track ? getComputedStyle(track).backgroundColor : '',
     fillBg: fill ? getComputedStyle(fill).backgroundColor : '',
     radius: getComputedStyle(t).borderRadius,
+    clipboard: t.dataset.clipboard || '',
     text: t.innerText.replace(/\n+/g, ' | '),
   };
 }, sel);
+
+// 从采集到的 __clipCalls 里取出最近一次 GM_setClipboard 的 HTML + base64
+const readClipboard = page => page.evaluate(() => {
+  const calls = window.__clipCalls || [];
+  const c = calls[calls.length - 1];
+  if (!c) return null;
+  const m = String(c.data).match(/^<img\s+src="data:image\/gif;base64,([^"]+)"/);
+  return { count: calls.length, info: c.info, b64: m ? m[1] : null };
+});
 
 (async () => {
   const server = await startServer();
@@ -366,8 +376,15 @@ const readToast = (page, sel = '#twgif-toast') => page.evaluate((selector) => {
   await page.waitForTimeout(500);
   const finalToast = await readToast(page, '[data-twgif-job]');
   console.log('final toast:', JSON.stringify(finalToast));
-  assert(finalToast.text === '已保存 tctm52_2133203457381384649.gif', '完成 toast 文案应正确');
+  assert(finalToast.text === '已保存 tctm52_2133203457381384649.gif · 已复制', '完成 toast 文案应正确');
+  assert(finalToast.clipboard === 'copied', '完成态 data-clipboard 应为 copied，实际: ' + finalToast.clipboard);
   assert(finalToast.mode === 'hidden' && finalToast.trackDisplay === 'none', '完成后进度条应隐藏');
+
+  const clip0 = await readClipboard(page);
+  console.log('clipboard:', JSON.stringify({ count: clip0 && clip0.count, info: clip0 && clip0.info, b64Len: clip0 && clip0.b64 && clip0.b64.length }));
+  assert(clip0 && clip0.info === 'html' && clip0.b64, '完成后应调用 GM_setClipboard 写入 HTML data URL');
+  assert(Buffer.from(clip0.b64, 'base64').equals(fs.readFileSync(outPath)),
+    '剪贴板 HTML 内嵌 GIF 应与下载的 out.gif 逐字节一致');
 
   const toastLog = await page.evaluate(() => {
     clearInterval(window.__toastRec);
@@ -489,8 +506,9 @@ const readToast = (page, sel = '#twgif-toast') => page.evaluate((selector) => {
     '直链下载进度应出现中间值并递增: ' + directVals.join(','));
   const directToast = await readToast(page, '[data-twgif-job]');
   console.log('direct final toast:', JSON.stringify(directToast));
-  assert(directToast.text === '已保存 tctm52_2133203457381384649.gif' && directToast.mode === 'hidden',
+  assert(directToast.text === '已保存 tctm52_2133203457381384649.gif · 已复制' && directToast.mode === 'hidden',
     '直链任务完成后应显示已保存并隐藏进度条');
+  assert(directToast.clipboard === 'copied', '直链任务完成后 data-clipboard 应为 copied');
   assert(fs.readFileSync(directPath).equals(fs.readFileSync(outPath)), '直链任务产出的 GIF 应与 API 路径完全一致');
   fs.unlinkSync(directPath);
 
@@ -523,8 +541,9 @@ const readToast = (page, sel = '#twgif-toast') => page.evaluate((selector) => {
   assert(fallbackToastLog.some(r => /正在解析/.test(r.label) && r.mode === 'indeterminate'),
     '回退路径应显示“正在解析”不定进度条');
   const fallbackToast = await readToast(page, '[data-twgif-job]');
-  assert(fallbackToast.text === '已保存 tctm52_2133203457381384649.gif' && fallbackToast.mode === 'hidden',
+  assert(fallbackToast.text === '已保存 tctm52_2133203457381384649.gif · 已复制' && fallbackToast.mode === 'hidden',
     '回退路径完成后应显示已保存并隐藏进度条');
+  assert(fallbackToast.clipboard === 'copied', '回退路径完成后 data-clipboard 应为 copied');
   assert(fs.readFileSync(fallbackPath).equals(fs.readFileSync(outPath)), '回退路径产出的 GIF 应与 API 路径完全一致');
   fs.unlinkSync(fallbackPath);
 
@@ -548,8 +567,9 @@ const readToast = (page, sel = '#twgif-toast') => page.evaluate((selector) => {
     '引用推文 GIF 应按被引用推文命名，实际: ' + quoteDl.suggestedFilename());
   await page.waitForTimeout(400);
   const quoteToast = await readToast(page, '[data-twgif-job]');
-  assert(quoteToast.text === '已保存 quoteduser_3333333333333333333.gif',
+  assert(quoteToast.text === '已保存 quoteduser_3333333333333333333.gif · 已复制',
     '引用推文 GIF 完成 toast 应使用被引用推文命名，实际: ' + quoteToast.text);
+  assert(quoteToast.clipboard === 'copied', '引用推文任务完成后 data-clipboard 应为 copied');
   assert(fs.readFileSync(quotePath).equals(fs.readFileSync(outPath)),
     '引用推文下载的 GIF 应与主推文 GIF 内容一致');
   fs.unlinkSync(quotePath);
