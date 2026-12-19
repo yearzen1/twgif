@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X 推文转 GIF
 // @namespace    https://github.com/yearzen1/twgif
-// @version      0.6.0
+// @version      0.6.1
 // @description  在 X 的 GIF 右键菜单里添加“保存 GIF 图片”，浏览器内把推文动图转成真正的 GIF 下载，并在完成后自动写入剪贴板
 // @author       yearzen1
 // @license      MIT
@@ -500,18 +500,38 @@
     return '<img src="data:image/gif;base64,' + bytesToBase64(gif) + '" alt="' + alt + '">';
   }
 
-  function copyGifToClipboard(gif, filename) {
-    if (typeof GM_setClipboard !== 'function') {
+  // 一次写入两种剪贴板格式：
+  //   text/html  → <img src="data:image/gif;base64,...">（微信等解析 HTML 的应用可粘贴动图）
+  //   text/plain → 文件名（记事本 / 搜索框 / 代码编辑器等只读纯文本的应用可粘贴）
+  // navigator.clipboard.write 被拒或不可用时回退到 GM_setClipboard(html)，保证微信路线不退化。
+  async function copyGifToClipboard(gif, filename) {
+    const name = String(filename || 'twgif.gif');
+    const html = gifClipboardHtml(gif, name);
+    const CI = typeof ClipboardItem !== 'undefined' ? ClipboardItem
+      : (typeof window !== 'undefined' ? window.ClipboardItem : undefined);
+    if (typeof navigator !== 'undefined' && navigator.clipboard &&
+        typeof navigator.clipboard.write === 'function' && typeof CI === 'function') {
+      try {
+        await navigator.clipboard.write([new CI({
+          'text/html': new Blob([html], { type: 'text/html' }),
+          'text/plain': new Blob([name], { type: 'text/plain' }),
+        })]);
+        return { ok: true, formats: ['html', 'text'] };
+      } catch (err) {
+        console.warn('[twgif] 双格式剪贴板写入失败，回退 GM_setClipboard', err);
+      }
+    }
+    if (typeof GM_setClipboard === 'function') {
+      try {
+        GM_setClipboard(html, 'html');
+        return { ok: true, formats: ['html'] };
+      } catch (err) {
+        console.warn('[twgif] GM_setClipboard 写入失败', err);
+      }
+    } else {
       console.warn('[twgif] GM_setClipboard 不可用，跳过剪贴板复制');
-      return false;
     }
-    try {
-      GM_setClipboard(gifClipboardHtml(gif, filename), 'html');
-      return true;
-    } catch (err) {
-      console.warn('[twgif] 剪贴板复制失败', err);
-      return false;
-    }
+    return { ok: false, formats: [] };
   }
 
   /* ==================== 推文定位 ==================== */
@@ -1039,8 +1059,10 @@
 
       const filename = target.author + '_' + target.id + '.gif';
       await saveBlob(new Blob([gif], { type: 'image/gif' }), filename);
-      const copied = copyCfg.enabled ? copyGifToClipboard(gif, filename) : false;
+      const copyResult = copyCfg.enabled ? await copyGifToClipboard(gif, filename) : null;
+      const copied = !!(copyResult && copyResult.ok);
       card.el.setAttribute('data-clipboard', copyCfg.enabled ? (copied ? 'copied' : 'failed') : 'off');
+      card.el.setAttribute('data-clipboard-formats', copied ? copyResult.formats.join('+') : 'none');
       card.set('已保存 ' + filename + (copied ? ' · 已复制' : ''), null);
       card.el.setAttribute('data-state', 'done');
       card.hideAfter(3000, true);
