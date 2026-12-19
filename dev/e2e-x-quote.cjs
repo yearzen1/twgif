@@ -30,8 +30,11 @@ function assert(cond, msg) {
 
 function gmFetch(target) {
   return new Promise(resolve => {
-    const args = ['-sS', '-L', '--max-time', '170', '-x', TEST_PROXY, '-A', 'Mozilla/5.0',
-      '-w', '\n%{http_code}', target];
+    const args = ['-sS', '-L', '--max-time', '170', '-x', TEST_PROXY, '-A', 'Mozilla/5.0'];
+    if (/^https:\/\/cdn\.syndication\.twimg\.com\//.test(target)) {
+      args.push('-H', 'Origin: https://platform.twitter.com');
+    }
+    args.push('-w', '\n%{http_code}', target);
     execFile('curl.exe', args, { encoding: 'buffer', maxBuffer: 300 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) {
         resolve({ error: String(err.message || err) + ' ' + (stderr ? String(stderr) : '') });

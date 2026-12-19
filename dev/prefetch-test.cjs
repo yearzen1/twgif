@@ -216,6 +216,24 @@ async function openMenuOn(page, selector, menuSel, itemSel, right = true) {
   await page.waitForTimeout(20);
   let apis = await gmApiCalls(page);
   assert(apis.length === 1, '右键普通视频应立即预解析一次 tweet-result，实际: ' + JSON.stringify(apis));
+  const apiCall = await page.evaluate(() => window.__gmCalls.find(c => /tweet-result\?/.test(c.url)));
+  assert(apiCall && apiCall.headers && apiCall.headers.Origin === 'https://platform.twitter.com',
+    'tweet-result 请求应带 Origin: https://platform.twitter.com，实际: ' + JSON.stringify(apiCall && apiCall.headers));
+  const sigInfo = await page.evaluate(() => {
+    const u = new URL(window.__gmCalls.find(c => /tweet-result\?/.test(c.url)).url);
+    const sig = window.__twgif.getSignature('4444444444444444444');
+    const keys = Object.keys(sig);
+    const fixture = window.__twgif.getSignature('2133203457381384649');
+    return {
+      keys: keys.length,
+      allMatch: keys.length >= 4 && keys.every(k => u.searchParams.get(k) === sig[k]),
+      fixture: fixture,
+    };
+  });
+  assert(sigInfo.allMatch, 'tweet-result URL 应附带由推文 ID 派生的签名参数，实际: ' + JSON.stringify(sigInfo));
+  assert(sigInfo.fixture.i3vect === '9r9s08lwfg3q' && sigInfo.fixture.l44htl === '608rps4rjo7f' &&
+    sigInfo.fixture['6psewm'] === 'cnf8yzsdzq2b' && sigInfo.fixture['7rrotj'] === '1k9ey8w48758',
+    'getSignature 结果应与 react-tweet #229 基准一致，实际: ' + JSON.stringify(sigInfo.fixture));
   await page.waitForTimeout(100);
   const dl1p = page.waitForEvent('download', { timeout: 8000 });
   await page.click('#x-menu-video [data-twgif-menu="video"]');
@@ -245,14 +263,14 @@ async function openMenuOn(page, selector, menuSel, itemSel, right = true) {
   const dl2 = await dl2p;
   const out2 = path.join(os.tmpdir(), 'twgif-prefetch-2.gif');
   await dl2.saveAs(out2);
-  await page.waitForTimeout(250);
-  const card2 = await readLastCard(page);
-  assert(card2 && /已(保存|复制)/.test(card2.text), '悬停预下载后点击应完成 GIF 任务，实际: ' + JSON.stringify(card2));
+  const card2 = await waitCardDone(page, 'tctm52_2133203457381384649.gif');
+  assert(card2.state === 'done' && /已(保存|复制)/.test(card2.text), '悬停预下载后点击应完成 GIF 任务，实际: ' + JSON.stringify(card2));
   vids = await gmVideoCalls(page);
   assert(vids.length === 1, '悬停 + 点击不应重复下载视频，实际: ' + JSON.stringify(vids));
   assert(fs.readFileSync(out2).length > 0, '应产出 GIF 文件');
   if (fs.existsSync(out2)) fs.unlinkSync(out2);
   console.log('2) 悬停预下载 + 点击接管去重: PASS');
+  await clearCards(page);
 
   // 3) 未点击关闭菜单（Escape）：中止进行中的预下载，不建任务、不报错、不留缓存
   const before3 = downloads.length;
@@ -282,6 +300,7 @@ async function openMenuOn(page, selector, menuSel, itemSel, right = true) {
   console.log('3) 关闭菜单取消未接管预下载: PASS');
 
   // 4) 403：GM 重试（带 Referer）→ 页面 fetch 回退成功
+  await clearCards(page);
   await page.evaluate(url => {
     window.__twgif.clearCaches();
     window.__resetMock({
@@ -295,9 +314,8 @@ async function openMenuOn(page, selector, menuSel, itemSel, right = true) {
   const dl4 = await dl4p;
   const out4 = path.join(os.tmpdir(), 'twgif-prefetch-4.gif');
   await dl4.saveAs(out4);
-  await page.waitForTimeout(250);
-  const card4 = await readLastCard(page);
-  assert(card4 && /已(保存|复制)/.test(card4.text), '403 后重试 + 页面 fetch 回退应成功，实际: ' + JSON.stringify(card4));
+  const card4 = await waitCardDone(page, 'tctm52_2133203457381384649.gif');
+  assert(card4.state === 'done' && /已(保存|复制)/.test(card4.text), '403 后重试 + 页面 fetch 回退应成功，实际: ' + JSON.stringify(card4));
   vids = await gmVideoCalls(page);
   assert(vids.length === 2, '403 应重试 1 次 GM 请求，实际: ' + JSON.stringify(vids));
   assert(vids[1].referer === 'https://x.com/', '重试请求应带 Referer https://x.com/');
@@ -307,6 +325,7 @@ async function openMenuOn(page, selector, menuSel, itemSel, right = true) {
   console.log('4) 403 重试 + 页面 fetch 回退: PASS');
 
   // 5) 403 全部失败：失败不缓存；悬停预取静默失败，点击时重新下载成功
+  await page.waitForTimeout(200);
   await clearCards(page);
   await page.evaluate(url => {
     window.__twgif.clearCaches();
@@ -329,9 +348,8 @@ async function openMenuOn(page, selector, menuSel, itemSel, right = true) {
   const dl5 = await dl5p;
   const out5 = path.join(os.tmpdir(), 'twgif-prefetch-5.gif');
   await dl5.saveAs(out5);
-  await page.waitForTimeout(250);
-  const card5 = await readLastCard(page);
-  assert(card5 && /已(保存|复制)/.test(card5.text), '预取失败后点击应重新下载成功，实际: ' + JSON.stringify(card5));
+  const card5 = await waitCardDone(page, 'tctm52_2133203457381384649.gif');
+  assert(card5.state === 'done' && /已(保存|复制)/.test(card5.text), '预取失败后点击应重新下载成功，实际: ' + JSON.stringify(card5));
   vids = await gmVideoCalls(page);
   assert(vids.length === 3, '点击应再发起一次新请求（失败不缓存），实际: ' + JSON.stringify(vids));
   if (fs.existsSync(out5)) fs.unlinkSync(out5);

@@ -33,8 +33,11 @@ function sha256(buf) {
 }
 
 function gmFetch(target, cb) {
-  const args = ['-sS', '-L', '--max-time', '170', '-x', TEST_PROXY, '-A', 'Mozilla/5.0',
-    '-w', '\n%{http_code}', target];
+  const args = ['-sS', '-L', '--max-time', '170', '-x', TEST_PROXY, '-A', 'Mozilla/5.0'];
+  if (/^https:\/\/cdn\.syndication\.twimg\.com\//.test(target)) {
+    args.push('-H', 'Origin: https://platform.twitter.com');
+  }
+  args.push('-w', '\n%{http_code}', target);
   execFile('curl.exe', args, { encoding: 'buffer', maxBuffer: 300 * 1024 * 1024 }, (err, stdout, stderr) => {
     if (err) {
       cb({ error: String(err.message || err) + ' ' + (stderr ? String(stderr) : '') });
@@ -92,16 +95,13 @@ function startServer() {
   const prep = await page.evaluate(async () => {
     const req = o => new Promise((res, rej) => window.GM_xmlhttpRequest({ ...o, onload: res, onerror: rej }));
     const id = '2133203457381384649';
-    const token = ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
-    const api = 'https://cdn.syndication.twimg.com/tweet-result?id=' + id + '&token=' + token + '&lang=zh-cn';
 
     let t0 = performance.now();
-    const r = await req({ method: 'GET', url: api, responseType: 'json' });
+    const info = await window.__twgif.resolveMediaInfo(id);
     const apiMs = performance.now() - t0;
-    const variant = r.response.mediaDetails[0].video_info.variants[0];
 
     t0 = performance.now();
-    const d = await req({ method: 'GET', url: variant.url, responseType: 'arraybuffer' });
+    const d = await req({ method: 'GET', url: info.url, responseType: 'arraybuffer' });
     const downloadMs = performance.now() - t0;
 
     const blob = new Blob([d.response], { type: 'video/mp4' });

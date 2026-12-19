@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X 推文转 GIF
 // @namespace    https://github.com/yearzen1/twgif
-// @version      0.9.2
+// @version      0.9.3
 // @description  在 X 的 GIF/视频右键菜单里添加“保存 GIF 图片”和“保存视频”：GIF 转码后写入剪贴板（可选保存文件），视频直接保存 mp4
 // @author       yearzen1
 // @license      MIT
@@ -276,13 +276,51 @@
     });
   }
 
+  // 2026-12-19 起 tweet-result 要求由推文 ID 派生的签名参数 + Origin: https://platform.twitter.com
+  // 移植自 vercel/react-tweet PR #229 的 getSignature，保证与 X embed 发出的参数一致
+  function getSignature(id) {
+    let seed = 9;
+    for (const c of id) seed = Math.imul(seed ^ c.charCodeAt(0), 9 ** 9);
+    seed ^= seed >>> 9;
+    const rand = () => {
+      let h = (seed += 0x6d2b79f5);
+      h = Math.imul(h ^ (h >>> 15), h | 1);
+      h ^= h + Math.imul(h ^ (h >>> 7), h | 61);
+      return ((h ^ (h >>> 14)) >>> 0) / 2 ** 32;
+    };
+    const byte = () => Math.floor(rand() * 256);
+    const range = (lo, hi) =>
+      Number(((byte() * (hi - lo)) / 255 + lo).toFixed(2));
+    const params = {};
+    for (let i = 0; i < range(4, 10); i++) {
+      const name = rand().toString(36).slice(2, 8);
+      const digits =
+        String(Number(id) * byte())
+          .slice(-range(7, 15))
+          .split('e')[0] || '-1';
+      const reversed = [...digits].reverse().join('').replace(/0/g, '');
+      params[name] = (Number(reversed) * Math.PI).toString(36).replace('.', '8');
+    }
+    return params;
+  }
+
   // 返回按码率从高到低排序的全部 mp4 变体地址；解析失败不缓存，点击时会重新尝试
   async function resolveMediaInfo(id) {
     const token = ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
-    const api = 'https://cdn.syndication.twimg.com/tweet-result?id=' + id +
-      '&token=' + token + '&lang=zh-cn';
+    const api = new URL('https://cdn.syndication.twimg.com/tweet-result');
+    api.searchParams.set('id', id);
+    api.searchParams.set('token', token);
+    api.searchParams.set('lang', 'zh-cn');
+    for (const [name, value] of Object.entries(getSignature(id))) {
+      api.searchParams.set(name, value);
+    }
 
-    const res = await gmRequest({ method: 'GET', url: api, responseType: 'json' });
+    const res = await gmRequest({
+      method: 'GET',
+      url: api.toString(),
+      responseType: 'json',
+      headers: { Origin: 'https://platform.twitter.com', Accept: 'application/json' },
+    });
     if (res.status < 200 || res.status >= 300) {
       throw new Error('推文接口返回 ' + res.status);
     }
@@ -1843,6 +1881,7 @@
     window.__twgif = {
       resolveMediaURL,
       resolveMediaInfo,
+      getSignature,
       directVideoURL,
       prefetchResolveForCtx,
       prefetchForCtx,
