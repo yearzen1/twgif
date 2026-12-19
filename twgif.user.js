@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X 推文转 GIF
 // @namespace    https://github.com/yearzen1/twgif
-// @version      0.7.0
+// @version      0.8.0
 // @description  在 X 的 GIF 右键菜单里添加“保存 GIF 图片”，浏览器内把推文动图转成真正的 GIF 下载，并在完成后自动写入剪贴板
 // @author       yearzen1
 // @license      MIT
@@ -645,30 +645,36 @@
     return svg;
   }
 
-  // 克隆 X 原生“复制 GIF 地址”菜单项，保留全部 Tailwind 类，只换图标和文字
+  const MENU_INJECT = {
+    gif: { attr: '1', text: '保存 GIF 图片' },
+    video: { attr: 'video', text: '保存视频' },
+  };
+
+  function findMenuLabel(item, anchorLabel) {
+    const els = Array.from(item.querySelectorAll('div, span'))
+      .filter(el => (el.textContent || '').trim() === anchorLabel);
+    if (els.length) return els[els.length - 1]; // 取最深层的纯文字节点（真实 X 是 span，harness 是 div.lbl）
+    return Array.from(item.querySelectorAll('div, span'))
+      .find(el => anchorLabel && (el.textContent || '').trim().includes(anchorLabel)) || null;
+  }
+
+  // 克隆 X 原生菜单项，保留全部 Tailwind 类，只换文字；原生项带图标时把图标换成下载箭头
   // ctx 在注入时快照，避免菜单 A 还开着时右键 B 导致 A 的点击用错推文
-  function makeMenuItem(copyItem, ctx) {
-    const item = copyItem.cloneNode(true);
+  function makeMenuItem(anchorItem, ctx, opts) {
+    const kind = opts && opts.kind === 'video' ? 'video' : 'gif';
+    const meta = MENU_INJECT[kind];
+    const item = anchorItem.cloneNode(true);
     item.removeAttribute('id');
-    item.setAttribute('data-twgif-menu', '1');
+    item.setAttribute('data-twgif-menu', meta.attr);
 
-    const label = Array.from(item.querySelectorAll('div'))
-      .find(d => (d.textContent || '').includes('复制 GIF 地址'));
-    if (label) {
-      label.textContent = '保存 GIF 图片';
-    } else {
-      item.textContent = '保存 GIF 图片';
-    }
+    const anchorLabel = (opts && opts.anchorLabel ? opts.anchorLabel : (anchorItem.textContent || '')).trim();
+    const label = findMenuLabel(item, anchorLabel);
+    if (label) label.textContent = meta.text;
+    else item.textContent = meta.text;
 
-    const icon = downloadIconSVG();
-    const holder = item.querySelector('span');
-    if (holder) {
-      const old = holder.querySelector('svg');
-      if (old) old.replaceWith(icon);
-      else holder.appendChild(icon);
-    } else {
-      item.insertBefore(icon, item.firstChild);
-    }
+    // 真实 X 的菜单项没有图标，此时保持纯文字；harness / 旧版菜单带 svg 时替换为下载箭头
+    const oldIcon = item.querySelector('svg');
+    if (oldIcon) oldIcon.replaceWith(downloadIconSVG());
 
     // 克隆节点不会进 Base UI 的高亮状态，手动补 data-highlighted 让原生 hover 样式生效
     const highlight = () => item.setAttribute('data-highlighted', '');
@@ -686,7 +692,8 @@
         toast('未找到推文信息', 3000);
         return;
       }
-      enqueueGifJob(ctx);
+      if (kind === 'video') enqueueVideoJob(ctx);
+      else enqueueGifJob(ctx);
     });
     item.addEventListener('keydown', e => {
       if (e.key === 'Enter' || e.key === ' ') {
@@ -708,19 +715,49 @@
     }
   }
 
+  // 真实 X 菜单文案：GIF 为“复制 GIF 地址”，普通视频为“复制视频地址”；兼容英文界面
+  const GIF_NATIVE_RE = /复制\s*GIF\s*(地址|链接)|copy\s+gif\s+(address|link)/i;
+  const VIDEO_NATIVE_RE = /复制\s*视频\s*(地址|链接)|copy\s+video\s+(address|link)/i;
+
   function enhanceMenus() {
     if (!lastCtx) return;
     document.querySelectorAll('[role="menu"]').forEach(menu => {
       if (!isVisible(menu)) return;
-      const copyItem = Array.from(menu.querySelectorAll('[role="menuitem"]'))
-        .find(it => (it.textContent || '').includes('复制 GIF 地址'));
-      if (!copyItem) return;
-      if (menu.querySelector('[data-twgif-menu="1"]')) return;
-      const parent = copyItem.parentElement;
-      if (!parent) return;
+      const items = Array.from(menu.querySelectorAll('[role="menuitem"]'));
+      if (!items.length) return;
+      const nativeItems = items.filter(it => !it.hasAttribute('data-twgif-menu'));
+      if (!nativeItems.length) return;
+      const gifNative = nativeItems.find(it => GIF_NATIVE_RE.test((it.textContent || '').trim())) || null;
+      const videoNative = nativeItems.find(it => VIDEO_NATIVE_RE.test((it.textContent || '').trim())) || null;
+      const styleAnchor = gifNative || videoNative || nativeItems[0];
 
-      captureTheme(menu, copyItem);
-      parent.appendChild(makeMenuItem(copyItem, lastCtx));
+      captureTheme(menu, styleAnchor);
+      const hasGif = !!menu.querySelector('[data-twgif-menu="1"]');
+      const hasVideo = !!menu.querySelector('[data-twgif-menu="video"]');
+
+      if (gifNative && !hasGif) {
+        const gifItem = makeMenuItem(gifNative, lastCtx, {
+          kind: 'gif',
+          anchorLabel: (gifNative.textContent || '').trim(),
+        });
+        gifNative.insertAdjacentElement('afterend', gifItem);
+      }
+
+      if (!hasVideo) {
+        // GIF 菜单：排在“保存 GIF 图片”之后；普通视频菜单：排在“复制视频地址”之后；文案不识别时兜底第一个原生项
+        const videoItem = makeMenuItem(styleAnchor, lastCtx, {
+          kind: 'video',
+          anchorLabel: (styleAnchor.textContent || '').trim(),
+        });
+        if (gifNative) {
+          const gifInjected = menu.querySelector('[data-twgif-menu="1"]');
+          (gifInjected || gifNative).insertAdjacentElement('afterend', videoItem);
+        } else if (videoNative) {
+          videoNative.insertAdjacentElement('afterend', videoItem);
+        } else {
+          styleAnchor.insertAdjacentElement('afterend', videoItem);
+        }
+      }
     });
   }
 
@@ -962,7 +999,7 @@
     syncQueueCards();
   }
 
-  function enqueueGifJob(ctx) {
+  function enqueueJob(ctx, type) {
     if (!ctx || !ctx.id) {
       toast('未找到推文信息', 3000);
       return null;
@@ -973,16 +1010,24 @@
     }
 
     const seq = ++jobSeq;
-    const job = { seq, ctx, card: createToastCard({ job: seq }) };
+    const job = { seq, ctx, type, card: createToastCard({ job: seq }) };
+    job.card.el.setAttribute('data-job-type', type);
     job.card.set('排队中…', null);
     jobQueue.push(job);
     pumpJobs();
     return job;
   }
 
+  function enqueueGifJob(ctx) { return enqueueJob(ctx, 'gif'); }
+  function enqueueVideoJob(ctx) { return enqueueJob(ctx, 'video'); }
+
   // 兼容旧入口（测试与外部调用）
   function runGifJob(ctx) {
     return enqueueGifJob(ctx);
+  }
+
+  function runVideoJob(ctx) {
+    return enqueueVideoJob(ctx);
   }
 
   async function runJob(job) {
@@ -1050,6 +1095,19 @@
         throw new Error('视频超过 ' + cfg.maxMB + 'MB 限制');
       }
 
+      // 保存视频：直接下载源 mp4，不转码、不写剪贴板（不受 GIF 保存/复制开关影响）
+      if (job.type === 'video') {
+        const filename = target.author + '_' + target.id + '.mp4';
+        await saveBlob(videoBlob, filename);
+        card.el.setAttribute('data-saved', 'saved');
+        card.el.setAttribute('data-clipboard', 'off');
+        card.el.setAttribute('data-clipboard-formats', 'none');
+        card.set('已保存 ' + filename, null);
+        card.el.setAttribute('data-state', 'done');
+        card.hideAfter(3000, true);
+        return;
+      }
+
       objectURL = URL.createObjectURL(videoBlob);
       const gif = await videoToGif(objectURL, (stage, done, total) => {
         if (stage === 'palette') {
@@ -1087,7 +1145,7 @@
       card.hideAfter(doneOk ? 3000 : 5000, true);
     } catch (err) {
       console.error('[twgif]', err);
-      card.set('生成失败：' + String((err && err.message) || err), null);
+      card.set((job.type === 'video' ? '保存失败：' : '生成失败：') + String((err && err.message) || err), null);
       card.el.setAttribute('data-state', 'failed');
       card.hideAfter(5000, true);
     } finally {
@@ -1155,6 +1213,8 @@
       enhanceMenus,
       runGifJob,
       enqueueGifJob,
+      runVideoJob,
+      enqueueVideoJob,
       toast,
       gifClipboardHtml,
       copyGifToClipboard,
