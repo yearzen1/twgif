@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X 推文转 GIF
 // @namespace    https://github.com/yearzen1/twgif
-// @version      0.5.0
-// @description  在 X 的 GIF 右键菜单里添加“保存 GIF 图片”，浏览器内把推文动图转成真正的 GIF 下载
+// @version      0.6.0
+// @description  在 X 的 GIF 右键菜单里添加“保存 GIF 图片”，浏览器内把推文动图转成真正的 GIF 下载，并在完成后自动写入剪贴板
 // @author       yearzen1
 // @license      MIT
 // @match        https://x.com/*
@@ -11,6 +11,7 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
+// @grant        GM_setClipboard
 // @connect      cdn.syndication.twimg.com
 // @connect      video.twimg.com
 // @run-at       document-idle
@@ -25,6 +26,9 @@
 
   const DEFAULTS = { width: 480, fps: 12, maxSeconds: 10, maxMB: 80 };
   let cfg = Object.assign({}, DEFAULTS, GM_getValue('twgif.config', {}));
+  // 路线0（实验）：下载完成后把 GIF 以 HTML data URL 写入剪贴板，默认开启
+  const storedCopy = GM_getValue('twgif.copy', null);
+  const copyCfg = { enabled: !storedCopy || storedCopy.enabled !== false };
 
   /* ==================== GIF 编码器 ==================== */
 
@@ -477,6 +481,37 @@
     });
     downloadChain = run.catch(() => {});
     return run;
+  }
+
+  /* ==================== 剪贴板（路线0：HTML data URL） ==================== */
+
+  function bytesToBase64(bytes) {
+    const CHUNK = 0x8000;
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+    }
+    return btoa(binary);
+  }
+
+  // 把整个 GIF 以 data URL 嵌进 <img>，以 HTML 形式写剪贴板；能否保留动画取决于粘贴方是否解析 data URL
+  function gifClipboardHtml(gif, filename) {
+    const alt = String(filename || 'twgif.gif').replace(/[&"<>]/g, '');
+    return '<img src="data:image/gif;base64,' + bytesToBase64(gif) + '" alt="' + alt + '">';
+  }
+
+  function copyGifToClipboard(gif, filename) {
+    if (typeof GM_setClipboard !== 'function') {
+      console.warn('[twgif] GM_setClipboard 不可用，跳过剪贴板复制');
+      return false;
+    }
+    try {
+      GM_setClipboard(gifClipboardHtml(gif, filename), 'html');
+      return true;
+    } catch (err) {
+      console.warn('[twgif] 剪贴板复制失败', err);
+      return false;
+    }
   }
 
   /* ==================== 推文定位 ==================== */
@@ -1004,7 +1039,9 @@
 
       const filename = target.author + '_' + target.id + '.gif';
       await saveBlob(new Blob([gif], { type: 'image/gif' }), filename);
-      card.set('已保存 ' + filename, null);
+      const copied = copyCfg.enabled ? copyGifToClipboard(gif, filename) : false;
+      card.el.setAttribute('data-clipboard', copyCfg.enabled ? (copied ? 'copied' : 'failed') : 'off');
+      card.set('已保存 ' + filename + (copied ? ' · 已复制' : ''), null);
       card.el.setAttribute('data-state', 'done');
       card.hideAfter(3000, true);
     } catch (err) {
@@ -1020,6 +1057,16 @@
   }
 
   /* ==================== 设置 ==================== */
+
+  function setAutoCopy(enabled) {
+    copyCfg.enabled = !!enabled;
+    GM_setValue('twgif.copy', { enabled: copyCfg.enabled });
+  }
+
+  GM_registerMenuCommand('切换自动复制到剪贴板', () => {
+    setAutoCopy(!copyCfg.enabled);
+    alert('下载后自动复制到剪贴板：' + (copyCfg.enabled ? '已开启' : '已关闭'));
+  });
 
   GM_registerMenuCommand('设置 GIF 参数', () => {
     const w = parseInt(prompt('GIF 宽度（像素，建议 320–720）', String(cfg.width)), 10);
@@ -1058,6 +1105,9 @@
       runGifJob,
       enqueueGifJob,
       toast,
+      gifClipboardHtml,
+      copyGifToClipboard,
+      isAutoCopyEnabled: () => copyCfg.enabled,
       MAX_JOBS,
       activeJobCount: () => activeJobs.size,
       queuedJobCount: () => jobQueue.length,
