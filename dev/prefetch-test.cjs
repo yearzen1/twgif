@@ -107,6 +107,26 @@ async function installMock(page) {
                 { content_type: 'video/mp4', url: 'https://video.twimg.com/ext_tw_video/test/1280x720/high.mp4', bitrate: 2176000 },
               ]);
           const durationMs = b.durationMs === undefined ? 8000 : b.durationMs;
+          if (b.unifiedCard) {
+            const unified = {
+              type: 'video_website',
+              media_entities: {
+                '13_2132386892780077056': {
+                  id_str: '2132386892780077056',
+                  type: 'video',
+                  video_info: { duration_millis: durationMs, variants },
+                },
+              },
+            };
+            finish({
+              status: 200,
+              response: {
+                mediaDetails: [],
+                card: { name: 'unified_card', binding_values: { unified_card: { string_value: JSON.stringify(unified) } } },
+              },
+            });
+            return;
+          }
           finish({ status: 200, response: { mediaDetails: [{ video_info: { duration_millis: durationMs, variants } }] } });
         }, b.apiDelay == null ? 30 : b.apiDelay);
         return handle;
@@ -579,6 +599,42 @@ async function openMenuOn(page, selector, menuSel, itemSel, right = true) {
     '单一 mp4 变体应跳过画质面板直接下载，实际: ' + JSON.stringify({ onlyPickerSeen, cardOnly, onlyCalls }));
   fs.unlinkSync(outOnly);
   console.log('11) 体积未知回退 + 单变体免弹窗: PASS');
+
+  // 12) unified_card 视频卡片（mediaDetails 为空，变体在 card.binding_values.unified_card）仍可解析并弹画质面板
+  await clearCards(page);
+  const CARD_VARIANTS = [
+    { bitrate: 832000, content_type: 'video/mp4', url: 'https://video.twimg.com/amplify_video/2132386892780077056/vid/avc1/640x360/2W3kTNlmbNLj6hNb.mp4?tag=14' },
+    { bitrate: 288000, content_type: 'video/mp4', url: 'https://video.twimg.com/amplify_video/2132386892780077056/vid/avc1/480x270/6tNYiNbaAhgy34MW.mp4?tag=14' },
+    { bitrate: 2176000, content_type: 'video/mp4', url: 'https://video.twimg.com/amplify_video/2132386892780077056/vid/avc1/1280x720/E8WR13BffP-IS2b-.mp4?tag=14' },
+    { content_type: 'application/x-mpegURL', url: 'https://video.twimg.com/amplify_video/2132386892780077056/pl/RO6NL9Ft-R8f67TX.m3u8?tag=14' },
+  ];
+  await page.evaluate(variants => {
+    window.__twgif.clearCaches();
+    window.__resetMock({ gm: { unifiedCard: true, durationMs: 30046, variants, defaultVideo: { delay: 5 } } });
+  }, CARD_VARIANTS);
+  const cardInfo = await page.evaluate(() => window.__twgif.resolveMediaInfo('2132488895489245556'));
+  assert(cardInfo.variants.length === 3 && cardInfo.variantDetails.length === 3 &&
+    cardInfo.url.includes('/1280x720/E8WR13BffP-IS2b-.mp4') &&
+    cardInfo.variantDetails[0].quality === '720p' &&
+    cardInfo.variantDetails[0].width === 1280 && cardInfo.variantDetails[0].height === 720 &&
+    cardInfo.variantDetails[0].durationMs === 30046 &&
+    Math.round(cardInfo.variantDetails[0].sizeBytes / 1048576 * 10) === 78,
+    'unified_card 视频卡片应解析出 3 个 mp4 变体并按码率排序，实际: ' + JSON.stringify(cardInfo));
+  await page.keyboard.press('Escape');
+  await page.mouse.click(px, py, { button: 'right' });
+  await page.waitForSelector('#x-menu-video [data-twgif-menu="video"]', { state: 'visible', timeout: 3000 });
+  await page.waitForTimeout(60);
+  await page.click('#x-menu-video [data-twgif-menu="video"]');
+  await page.waitForSelector('[data-twgif-quality="0"]', { state: 'visible', timeout: 3000 });
+  const cardPicker = await page.evaluate(() => ({
+    count: document.querySelectorAll('[data-twgif-quality]').length,
+    first: document.querySelector('[data-twgif-quality="0"]').innerText.replace(/\n+/g, ' | '),
+  }));
+  assert(cardPicker.count === 3 && /720p/.test(cardPicker.first) && /1280×720/.test(cardPicker.first) &&
+    /2\.2 Mbps/.test(cardPicker.first) && /预计约 7\.8 MB/.test(cardPicker.first),
+    'unified_card 视频应弹出画质面板并显示最高画质信息，实际: ' + JSON.stringify(cardPicker));
+  await page.click('[data-twgif-quality-cancel]');
+  console.log('12) unified_card 视频卡片解析 + 画质面板: PASS');
 
   await browser.close().catch(() => {});
   server.close();

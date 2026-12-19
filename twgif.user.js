@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X 推文转 GIF
 // @namespace    https://github.com/yearzen1/twgif
-// @version      0.9.4
+// @version      0.9.5
 // @description  在 X 的 GIF/视频右键菜单里添加“保存 GIF 图片”和“保存视频”：GIF 转码后写入剪贴板（可选保存文件），视频直接保存 mp4
 // @author       yearzen1
 // @license      MIT
@@ -360,11 +360,10 @@
     const data = res.response || {};
     const details = [];
     const seen = new Set();
-    for (const m of data.mediaDetails || []) {
-      const info = m.video_info;
+    const addVideoInfo = info => {
       const durationMs = Number(info && info.duration_millis) || 0;
       for (const v of (info && info.variants) || []) {
-        if (v.content_type !== 'video/mp4' || !v.url || seen.has(v.url)) continue;
+        if (!v || v.content_type !== 'video/mp4' || !v.url || seen.has(v.url)) continue;
         seen.add(v.url);
         const { width, height } = resolutionFromVariant(v);
         details.push({
@@ -377,6 +376,21 @@
           sizeBytes: estimateVariantSize(v, durationMs),
         });
       }
+    };
+    for (const m of data.mediaDetails || []) addVideoInfo(m && m.video_info);
+
+    // 带外链卡片的视频推文（unified_card / video_website）不在 mediaDetails，
+    // 视频变体嵌在 card.binding_values.unified_card.string_value 的 JSON 字符串里
+    const bindings = data.card && data.card.binding_values;
+    const unifiedRaw = bindings && bindings.unified_card && bindings.unified_card.string_value;
+    if (typeof unifiedRaw === 'string' && unifiedRaw) {
+      try {
+        const unified = JSON.parse(unifiedRaw);
+        const entities = (unified && unified.media_entities) || {};
+        for (const entity of Object.values(entities)) {
+          if (entity && entity.video_info) addVideoInfo(entity.video_info);
+        }
+      } catch (e) { /* 卡片 JSON 异常时忽略，保留 mediaDetails 结果 */ }
     }
     if (!details.length) throw new Error('这条推文没有视频/GIF');
 
