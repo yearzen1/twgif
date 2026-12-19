@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X 推文转 GIF
 // @namespace    https://github.com/yearzen1/twgif
-// @version      0.9.1
+// @version      0.9.2
 // @description  在 X 的 GIF/视频右键菜单里添加“保存 GIF 图片”和“保存视频”：GIF 转码后写入剪贴板（可选保存文件），视频直接保存 mp4
 // @author       yearzen1
 // @license      MIT
@@ -260,7 +260,9 @@
     }
   }
 
-  /* ==================== 网络请求 ==================== */
+  /* ==================== 网络请求 / 预取缓存 ==================== */
+
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
   function gmRequest(opts) {
     return new Promise((resolve, reject) => {
@@ -274,7 +276,8 @@
     });
   }
 
-  async function resolveMediaURL(id) {
+  // 返回按码率从高到低排序的全部 mp4 变体地址；解析失败不缓存，点击时会重新尝试
+  async function resolveMediaInfo(id) {
     const token = ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
     const api = 'https://cdn.syndication.twimg.com/tweet-result?id=' + id +
       '&token=' + token + '&lang=zh-cn';
@@ -295,7 +298,66 @@
     if (!variants.length) throw new Error('这条推文没有视频/GIF');
 
     variants.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-    return variants[0].url;
+    return { url: variants[0].url, variants: variants.map(v => v.url) };
+  }
+
+  async function resolveMediaURL(id) {
+    return (await resolveMediaInfo(id)).url;
+  }
+
+  const RESOLVE_CACHE_TTL = 5 * 60 * 1000;
+  const RESOLVE_CACHE_MAX = 20;
+  const resolveCache = new Map(); // id -> { promise, info, done, ts }
+
+  function pruneResolveCache() {
+    const now = Date.now();
+    for (const [k, rec] of Array.from(resolveCache)) {
+      if (rec.done && now - rec.ts > RESOLVE_CACHE_TTL) resolveCache.delete(k);
+    }
+    while (resolveCache.size > RESOLVE_CACHE_MAX) {
+      let victim = null;
+      for (const [k, rec] of resolveCache) {
+        if (rec.done) { victim = k; break; }
+      }
+      if (victim === null) victim = resolveCache.keys().next().value;
+      if (victim === undefined) break;
+      resolveCache.delete(victim);
+    }
+  }
+
+  function storeResolvePromise(key, p) {
+    const rec = { promise: p, info: null, done: false, ts: Date.now() };
+    resolveCache.set(key, rec);
+    p.then(info => {
+      rec.info = info;
+      rec.done = true;
+      rec.ts = Date.now();
+      rec.promise = null;
+      pruneResolveCache();
+    }, () => {
+      if (resolveCache.get(key) === rec) resolveCache.delete(key);
+    });
+    p.catch(() => {});
+    pruneResolveCache();
+    return p;
+  }
+
+  // 解析缓存：同一推文只请求一次 tweet-result；失败不缓存，下一次右键/点击会重试
+  function resolveMediaCached(id) {
+    const key = String(id);
+    const hit = resolveCache.get(key);
+    if (hit) {
+      if (!hit.done) return hit.promise;
+      if (Date.now() - hit.ts <= RESOLVE_CACHE_TTL) return Promise.resolve(hit.info);
+      resolveCache.delete(key);
+    }
+    return storeResolvePromise(key, resolveMediaInfo(key));
+  }
+
+  // 强制重新解析（URL 过期或变体全部 403 时）
+  function resolveMediaFresh(id) {
+    const key = String(id);
+    return storeResolvePromise(key, resolveMediaInfo(key));
   }
 
   // 优先用页面 <video> 上的直链：X 的动画 GIF 元素 src 就是 video.twimg.com/tweet_video/*.mp4，
@@ -314,6 +376,432 @@
       if (m) return 'https://video.twimg.com/tweet_video/' + m[1] + '.mp4';
     } catch (e) { /* ignore */ }
     return null;
+  }
+
+  /* ==================== 视频下载预取与缓存 ==================== */
+
+  const DOWNLOAD_CACHE_TTL = 60 * 1000;
+  const DOWNLOAD_CACHE_MAX_ENTRIES = 3;
+  const DOWNLOAD_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+  const HOVER_PREFETCH_CANCEL_MS = 15000;
+  const DOWNLOAD_RETRY_DELAY_MS = 350;
+  const downloadEntries = new Map(); // url -> entry（进行中或已完成缓存）
+
+  function sizeLimitError() {
+    return new Error('视频超过 ' + cfg.maxMB + 'MB 限制');
+  }
+
+  function makeVideoDownloadError(status) {
+    const err = new Error('视频下载失败 ' + status);
+    err.status = status;
+    return err;
+  }
+
+  function isRetryableDownloadError(err) {
+    const st = (err && err.status) || 0;
+    return st === 403 || st === 429 || st >= 500;
+  }
+
+  function isSizeLimitError(err) {
+    return !!(err && /^视频超过 /.test(String(err.message || '')));
+  }
+
+  function exceedsSizeLimit(loaded, total) {
+    const maxBytes = cfg.maxMB * 1024 * 1024;
+    return (total > 0 && total > maxBytes) || (loaded > maxBytes);
+  }
+
+  // 底层 GM 请求：保留 abort 句柄，并保证 abort 后迟到的回调不会重复 settle
+  function rawGmRequest(opts) {
+    let handle = null;
+    let settled = false;
+    let rejectFn = null;
+    let abortReason = null;
+    const promise = new Promise((resolve, reject) => {
+      rejectFn = reject;
+      const finishResolve = res => { if (settled) return; settled = true; resolve(res); };
+      const finishReject = err => { if (settled) return; settled = true; reject(err); };
+      try {
+        const reqOpts = {
+          timeout: 180000,
+          ...opts,
+          onload: res => finishResolve(res),
+          onerror: () => finishReject(new Error('网络请求失败')),
+          ontimeout: () => finishReject(new Error('请求超时')),
+          onabort: () => finishReject(abortReason || new Error('已取消')),
+        };
+        if (opts.onprogress) {
+          const userProgress = opts.onprogress;
+          reqOpts.onprogress = e => { if (!settled) userProgress(e); };
+        }
+        handle = GM_xmlhttpRequest(reqOpts);
+      } catch (err) {
+        finishReject(err);
+      }
+    });
+    return {
+      promise,
+      abort(reason) {
+        abortReason = reason || new Error('已取消');
+        if (settled) return;
+        try {
+          if (handle && typeof handle.abort === 'function') handle.abort();
+        } catch (e) { /* ignore */ }
+        if (!settled) {
+          settled = true;
+          rejectFn(abortReason);
+        }
+      },
+    };
+  }
+
+  function gmDownloadAttempt(url, headers, onProgress, setAbort, entry) {
+    let req = null;
+    const opts = {
+      method: 'GET',
+      url,
+      responseType: 'arraybuffer',
+      onprogress: e => {
+        if (!e || (entry && entry.aborted)) return;
+        const loaded = Number(e.loaded) || 0;
+        const total = Number(e.total) || 0;
+        if (exceedsSizeLimit(loaded, total)) {
+          if (req) req.abort(sizeLimitError());
+          return;
+        }
+        onProgress(loaded, total);
+      },
+    };
+    if (headers) opts.headers = headers;
+    req = rawGmRequest(opts);
+    setAbort(reason => req.abort(reason));
+    return req.promise.then(res => {
+      if (!res || res.status < 200 || res.status >= 300) {
+        throw makeVideoDownloadError(res ? res.status : 0);
+      }
+      const buf = res.response;
+      if (!buf) throw new Error('视频响应为空');
+      const byteLength = buf.byteLength || 0;
+      if (byteLength > cfg.maxMB * 1024 * 1024) throw sizeLimitError();
+      return buf;
+    });
+  }
+
+  function canUsePageFetch() {
+    try {
+      if (typeof window.__twgifPageFetch === 'function') return true;
+      if (typeof location === 'undefined') return false;
+      return /(^|\.)(x|twitter)\.com$/i.test(location.hostname || '');
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // 403 回退：在页面上下文 fetch（自带 Referer/Origin，可能命中浏览器缓存）；
+  // 只在 x.com/twitter.com 或测试显式提供 __twgifPageFetch 时启用。
+  async function pageFetchAttempt(url, onProgress, setAbort) {
+    const fetchFn = typeof window.__twgifPageFetch === 'function'
+      ? window.__twgifPageFetch
+      : (typeof unsafeWindow !== 'undefined' && unsafeWindow.fetch
+          ? unsafeWindow.fetch.bind(unsafeWindow)
+          : window.fetch.bind(window));
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    setAbort(() => { try { if (controller) controller.abort(); } catch (e) { /* ignore */ } });
+
+    let res;
+    try {
+      res = await fetchFn(url, {
+        credentials: 'omit',
+        signal: controller ? controller.signal : undefined,
+      });
+    } catch (err) {
+      throw new Error('页面下载失败');
+    }
+    if (!res || !res.ok) throw makeVideoDownloadError(res ? res.status : 0);
+
+    const lenHeader = res.headers && res.headers.get ? res.headers.get('content-length') : null;
+    const total = lenHeader ? Number(lenHeader) : 0;
+    if (exceedsSizeLimit(0, total)) throw sizeLimitError();
+
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let loaded = 0;
+      for (;;) {
+        let part;
+        try {
+          part = await reader.read();
+        } catch (err) {
+          throw new Error('页面下载失败');
+        }
+        if (part.done) break;
+        const value = part.value;
+        if (!value) continue;
+        loaded += value.byteLength;
+        if (exceedsSizeLimit(loaded, total)) {
+          try { await reader.cancel(); } catch (e) { /* ignore */ }
+          throw sizeLimitError();
+        }
+        chunks.push(value);
+        onProgress(loaded, total);
+      }
+      const out = new Uint8Array(loaded);
+      let off = 0;
+      for (const c of chunks) {
+        out.set(c, off);
+        off += c.byteLength;
+      }
+      if (loaded > cfg.maxMB * 1024 * 1024) throw sizeLimitError();
+      return out.buffer;
+    }
+
+    let buf;
+    try {
+      buf = await res.arrayBuffer();
+    } catch (err) {
+      throw new Error('页面下载失败');
+    }
+    if (buf.byteLength > cfg.maxMB * 1024 * 1024) throw sizeLimitError();
+    onProgress(buf.byteLength, buf.byteLength);
+    return buf;
+  }
+
+  function evictDownloadEntry(entry) {
+    if (!entry) return;
+    if (entry.status === 'running') return;
+    if (downloadEntries.get(entry.url) === entry) downloadEntries.delete(entry.url);
+    if (entry.cleanupTimer) { clearTimeout(entry.cleanupTimer); entry.cleanupTimer = null; }
+    entry.bytes = null;
+    entry.listeners.clear();
+  }
+
+  function pruneDownloadCache(keepUrl) {
+    const now = Date.now();
+    for (const e of Array.from(downloadEntries.values())) {
+      if (e.status === 'done' && now - e.ts > DOWNLOAD_CACHE_TTL) evictDownloadEntry(e);
+    }
+    const evictable = Array.from(downloadEntries.values())
+      .filter(e => e.status === 'done' && e.url !== keepUrl)
+      .sort((a, b) => a.ts - b.ts);
+    let totalBytes = 0;
+    for (const e of downloadEntries.values()) {
+      if (e.status === 'done') totalBytes += (e.bytes ? e.bytes.byteLength : 0);
+    }
+    while (evictable.length &&
+           (downloadEntries.size > DOWNLOAD_CACHE_MAX_ENTRIES || totalBytes > DOWNLOAD_CACHE_MAX_BYTES)) {
+      const e = evictable.shift();
+      totalBytes -= e.bytes ? e.bytes.byteLength : 0;
+      evictDownloadEntry(e);
+    }
+  }
+
+  function abortDownloadEntry(entry, reason) {
+    if (!entry || entry.status !== 'running' || entry.aborted) return;
+    entry.aborted = true;
+    if (downloadEntries.get(entry.url) === entry) downloadEntries.delete(entry.url);
+    try {
+      if (entry.abortCurrent) entry.abortCurrent(reason || new Error('已取消'));
+    } catch (e) { /* ignore */ }
+  }
+
+  function runDownloadEntry(entry) {
+    const notify = () => {
+      const total = entry.total || 0;
+      for (const fn of Array.from(entry.listeners)) {
+        try { fn(entry.loaded, total); } catch (e) { /* ignore */ }
+      }
+    };
+    const onProgress = (loaded, total) => {
+      if (entry.status !== 'running' || entry.aborted) return;
+      entry.loaded = loaded || 0;
+      entry.total = total || 0;
+      notify();
+    };
+    const setAbort = fn => { entry.abortCurrent = fn; };
+
+    (async () => {
+      try {
+        let buf = null;
+        let firstErr = null;
+        try {
+          buf = await gmDownloadAttempt(entry.url, null, onProgress, setAbort, entry);
+        } catch (err) {
+          if (entry.aborted) throw new Error('已取消');
+          if (!isRetryableDownloadError(err)) throw err;
+          firstErr = err;
+        }
+        if (!buf && firstErr) {
+          await sleep(DOWNLOAD_RETRY_DELAY_MS);
+          if (entry.aborted) throw new Error('已取消');
+          try {
+            buf = await gmDownloadAttempt(entry.url, { Referer: 'https://x.com/' }, onProgress, setAbort, entry);
+          } catch (err) {
+            if (entry.aborted) throw new Error('已取消');
+            if (isSizeLimitError(err)) throw err;
+            // 明确的非可重试 HTTP 状态（如 404）：直接失败，交给上层回退 API
+            if (err && err.status && !isRetryableDownloadError(err)) throw err;
+            if (canUsePageFetch()) {
+              try {
+                buf = await pageFetchAttempt(entry.url, onProgress, setAbort);
+              } catch (err2) {
+                if (entry.aborted) throw new Error('已取消');
+                if (isSizeLimitError(err2)) throw err2;
+                throw (err2 && err2.status) ? err2 : firstErr;
+              }
+            } else {
+              throw (err && err.status) ? err : firstErr;
+            }
+          }
+        }
+        if (!buf) throw firstErr || new Error('视频响应为空');
+        if (entry.aborted) throw new Error('已取消');
+        const size = buf.byteLength || 0;
+        if (size > cfg.maxMB * 1024 * 1024) throw sizeLimitError();
+
+        entry.status = 'done';
+        entry.bytes = buf;
+        entry.loaded = size;
+        entry.total = size;
+        entry.ts = Date.now();
+        entry.abortCurrent = null;
+        notify();
+        entry.cleanupTimer = setTimeout(() => evictDownloadEntry(entry), DOWNLOAD_CACHE_TTL);
+        pruneDownloadCache(entry.url);
+        entry._resolve(buf);
+      } catch (err) {
+        entry.status = 'failed';
+        entry.error = err;
+        entry.ts = Date.now();
+        entry.abortCurrent = null;
+        if (downloadEntries.get(entry.url) === entry) downloadEntries.delete(entry.url);
+        entry._reject(err);
+      }
+    })();
+  }
+
+  // 同一 URL 的并发任务 / GIF 与视频切换 / 重复右键共用一次下载
+  function startDownloadEntry(url, opts) {
+    pruneDownloadCache();
+    const existing = downloadEntries.get(url);
+    if (existing && (existing.status === 'running' || existing.status === 'done')) {
+      return existing;
+    }
+    if (existing) evictDownloadEntry(existing);
+    const entry = {
+      url,
+      status: 'running',
+      loaded: 0,
+      total: 0,
+      bytes: null,
+      listeners: new Set(),
+      pinned: !!(opts && opts.pinned),
+      abortCurrent: null,
+      aborted: false,
+      error: null,
+      ts: Date.now(),
+      cleanupTimer: null,
+    };
+    entry.promise = new Promise((resolve, reject) => {
+      entry._resolve = resolve;
+      entry._reject = reject;
+    });
+    entry.promise.catch(() => {});
+    downloadEntries.set(url, entry);
+    runDownloadEntry(entry);
+    return entry;
+  }
+
+  function subscribeDownload(entry, fn) {
+    entry.listeners.add(fn);
+    if (entry.loaded > 0 || entry.total > 0) {
+      try { fn(entry.loaded, entry.total || 0); } catch (e) { /* ignore */ }
+    }
+    return () => entry.listeners.delete(fn);
+  }
+
+  /* ---------- 右键解析 + 悬停预下载 ---------- */
+
+  const ctxPrefetch = new WeakMap();
+  const hoverPrefetchSessions = new Set();
+
+  function ctxLiveVideoURL(ctx) {
+    if (!ctx) return null;
+    return (ctx.video && ctx.video.isConnected && directVideoURL(ctx.video)) || ctx.videoURL || null;
+  }
+
+  function cleanupHoverSession(session) {
+    if (!session) return;
+    hoverPrefetchSessions.delete(session);
+    if (session.timer) { clearTimeout(session.timer); session.timer = null; }
+  }
+
+  function trackHoverSession(session, entry) {
+    if (!session || session.pinned || session.aborted) return;
+    hoverPrefetchSessions.add(session);
+    if (!session.timer) {
+      session.timer = setTimeout(() => {
+        session.timer = null;
+        if (session.pinned) return;
+        session.aborted = true;
+        cleanupHoverSession(session);
+        if (session.entry && session.entry.status === 'running') abortDownloadEntry(session.entry);
+      }, HOVER_PREFETCH_CANCEL_MS);
+    }
+    entry.promise.then(() => cleanupHoverSession(session), () => cleanupHoverSession(session));
+  }
+
+  // 右键即预解析：无 DOM 直链（普通视频 blob:）时提前请求 tweet-result
+  function prefetchResolveForCtx(ctx) {
+    if (!ctx || !ctx.id) return;
+    if (ctxLiveVideoURL(ctx)) return;
+    const cand = (Array.isArray(ctx.candidates) && ctx.candidates[0]) || { id: ctx.id, author: ctx.author };
+    if (!cand || !cand.id) return;
+    resolveMediaCached(cand.id).catch(() => {});
+  }
+
+  // 悬停保存菜单项时提前下载；点击时由 pinCtxPrefetch 接管，菜单关闭会取消未接管的预取
+  function prefetchForCtx(ctx) {
+    if (!ctx || !ctx.id) return;
+    let session = ctxPrefetch.get(ctx);
+    if (!session) {
+      session = { ctx, pinned: false, aborted: false, entry: null, timer: null };
+      ctxPrefetch.set(ctx, session);
+    }
+    if (session.aborted) return;
+
+    const direct = ctxLiveVideoURL(ctx);
+    if (direct) {
+      if (!session.entry) {
+        session.entry = startDownloadEntry(direct, { pinned: session.pinned });
+        if (!session.pinned && session.entry.status === 'running') trackHoverSession(session, session.entry);
+      }
+      return;
+    }
+
+    const cand = (Array.isArray(ctx.candidates) && ctx.candidates[0]) || { id: ctx.id, author: ctx.author };
+    if (!cand || !cand.id) return;
+    resolveMediaCached(cand.id).then(info => {
+      if (session.aborted || session.entry) return;
+      session.entry = startDownloadEntry(info.url, { pinned: session.pinned });
+      if (!session.pinned && session.entry.status === 'running') trackHoverSession(session, session.entry);
+    }).catch(() => {});
+  }
+
+  function pinCtxPrefetch(ctx) {
+    const session = ctx && ctxPrefetch.get(ctx);
+    if (!session) return;
+    session.pinned = true;
+    cleanupHoverSession(session);
+    if (session.entry) session.entry.pinned = true;
+  }
+
+  function cancelHoverPrefetches() {
+    for (const session of Array.from(hoverPrefetchSessions)) {
+      if (session.pinned) { cleanupHoverSession(session); continue; }
+      session.aborted = true;
+      cleanupHoverSession(session);
+      if (session.entry && session.entry.status === 'running') abortDownloadEntry(session.entry);
+    }
   }
 
   /* ==================== 视频逐帧取样 ==================== */
@@ -464,7 +952,6 @@
   /* ==================== 下载 ==================== */
 
   // 同一页面连续触发自动下载会被 Chrome 拦截/弹权限提示，串行并拉开间隔
-  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   let downloadChain = Promise.resolve();
 
   function saveBlob(blob, filename) {
@@ -760,9 +1247,13 @@
       item.removeAttribute('data-highlighted');
       item.style.backgroundColor = '';
     };
-    item.addEventListener('mouseenter', highlight);
+    const onHover = () => {
+      highlight();
+      try { prefetchForCtx(ctx); } catch (err) { /* ignore */ }
+    };
+    item.addEventListener('mouseenter', onHover);
     item.addEventListener('mouseleave', unhighlight);
-    item.addEventListener('focus', highlight);
+    item.addEventListener('focus', onHover);
     item.addEventListener('blur', unhighlight);
     if (hoverState) {
       hoverState.watchers.push(() => {
@@ -773,6 +1264,8 @@
     item.addEventListener('click', e => {
       e.preventDefault();
       e.stopPropagation();
+      // 先接管悬停预取，再触发菜单关闭/Escape，避免已被点击的任务被当成未接管预取取消
+      pinCtxPrefetch(ctx);
       closeXMenu();
       if (!ctx || !ctx.id) {
         toast('未找到推文信息', 3000);
@@ -866,6 +1359,7 @@
 
   document.addEventListener('contextmenu', e => {
     try {
+      cancelHoverPrefetches();
       const video = findVideoAtPoint(e.clientX, e.clientY, e.target);
       if (!video) {
         lastCtx = null;
@@ -884,6 +1378,8 @@
         videoURL: directVideoURL(video),
         video,
       } : null;
+      // 无 DOM 直链时右键即预解析，菜单打开/鼠标移动到保存项期间把 tweet-result 延迟藏起来
+      if (lastCtx) prefetchResolveForCtx(lastCtx);
       setTimeout(enhanceMenus, 30);
       setTimeout(enhanceMenus, 150);
       setTimeout(enhanceMenus, 450);
@@ -891,6 +1387,22 @@
       console.error('[twgif] contextmenu', err);
     }
   }, true);
+
+  // 未点击就关闭菜单时取消未接管的悬停预下载：Escape、点菜单外区域、页面滚动、下一次右键
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') cancelHoverPrefetches();
+  }, true);
+  document.addEventListener('pointerdown', e => {
+    const t = e.target;
+    if (t && t.closest && t.closest('[data-twgif-menu]')) return;
+    cancelHoverPrefetches();
+  }, true);
+  window.addEventListener('scroll', e => {
+    const t = e.target;
+    if (t && t.closest && t.closest('[role="menu"]')) return;
+    cancelHoverPrefetches();
+  }, true);
+  window.addEventListener('pagehide', () => cancelHoverPrefetches(), true);
 
   /* ==================== 进度提示 ==================== */
 
@@ -1132,33 +1644,30 @@
 
     const downloadVideo = async url => {
       card.set('正在下载视频…', 0);
-      const res = await gmRequest({
-        method: 'GET',
-        url,
-        responseType: 'arraybuffer',
-        onprogress: e => {
-          if (e && e.total > 0) {
-            card.set('正在下载视频…', e.loaded / e.total * 100);
-          } else {
-            card.set('正在下载视频…', 'indeterminate');
-          }
-        },
+      const entry = startDownloadEntry(url, { pinned: true });
+      entry.pinned = true;
+      const unsub = subscribeDownload(entry, (loaded, total) => {
+        if (total > 0) card.set('正在下载视频…', loaded / total * 100);
+        else card.set('正在下载视频…', 'indeterminate');
       });
-      if (res.status < 200 || res.status >= 300) throw new Error('视频下载失败 ' + res.status);
-      return res.response;
+      try {
+        return await entry.promise;
+      } finally {
+        unsub();
+      }
     };
 
     try {
       let videoBuffer = null;
 
       // 点击时再读一次 DOM：右键瞬间引用卡片可能还在懒加载，src/poster 稍后才就绪
-      const liveVideoURL = (ctx.video && ctx.video.isConnected && directVideoURL(ctx.video)) ||
-        ctx.videoURL || null;
+      const liveVideoURL = ctxLiveVideoURL(ctx);
       if (liveVideoURL) {
-        // 有 DOM 直链时直接下载，省掉 tweet-result 接口（约 0.9–1.3s）
+        // 有 DOM 直链时直接下载，复用悬停时已经预取/已完成的下载；省掉 tweet-result 接口
         try {
           videoBuffer = await downloadVideo(liveVideoURL);
         } catch (err) {
+          if (isSizeLimitError(err)) throw err;
           console.warn('[twgif] 直链下载失败，回退接口解析', err);
         }
       }
@@ -1169,19 +1678,56 @@
           ? ctx.candidates
           : [{ id: ctx.id, author: ctx.author }];
         const candidates = rawCandidates.filter(c => c && c.id);
-        let resolvedURL = null;
+        let candidate = null;
+        let mediaInfo = null;
         let lastErr = null;
         for (const cand of candidates) {
           try {
-            resolvedURL = await resolveMediaURL(cand.id);
-            target = { id: String(cand.id), author: cleanAuthor(cand.author) };
+            mediaInfo = await resolveMediaCached(cand.id);
+            candidate = cand;
             break;
           } catch (err) {
             lastErr = err;
           }
         }
-        if (!resolvedURL) throw lastErr || new Error('这条推文没有视频/GIF');
-        videoBuffer = await downloadVideo(resolvedURL);
+        if (!candidate || !mediaInfo) throw lastErr || new Error('这条推文没有视频/GIF');
+        target = { id: String(candidate.id), author: cleanAuthor(candidate.author) };
+
+        let variants = (mediaInfo.variants && mediaInfo.variants.length)
+          ? mediaInfo.variants.slice()
+          : [mediaInfo.url];
+        let lastDlErr = null;
+        for (let i = 0; i < variants.length && !videoBuffer; i++) {
+          try {
+            videoBuffer = await downloadVideo(variants[i]);
+          } catch (err) {
+            lastDlErr = err;
+            if (isSizeLimitError(err)) throw err;
+            if (!isRetryableDownloadError(err)) throw err;
+          }
+        }
+        if (!videoBuffer) {
+          // URL 过期或全部变体 403：重新解析一次拿新地址，跳过已试过的 URL
+          try {
+            const tried = new Set(variants);
+            const fresh = await resolveMediaFresh(candidate.id);
+            const freshVariants = ((fresh.variants && fresh.variants.length) ? fresh.variants : [fresh.url])
+              .filter(u => !tried.has(u));
+            for (let i = 0; i < freshVariants.length && !videoBuffer; i++) {
+              try {
+                videoBuffer = await downloadVideo(freshVariants[i]);
+              } catch (err) {
+                lastDlErr = err;
+                if (isSizeLimitError(err)) throw err;
+                if (!isRetryableDownloadError(err)) throw err;
+              }
+            }
+          } catch (err) {
+            if (isSizeLimitError(err)) throw err;
+            if (!lastDlErr) lastDlErr = err;
+          }
+        }
+        if (!videoBuffer) throw lastDlErr || new Error('这条推文没有视频/GIF');
       }
 
       const videoBlob = new Blob([videoBuffer], { type: 'video/mp4' });
@@ -1296,7 +1842,27 @@
   if (typeof window !== 'undefined' && window.__TWGIF_TEST__) {
     window.__twgif = {
       resolveMediaURL,
+      resolveMediaInfo,
       directVideoURL,
+      prefetchResolveForCtx,
+      prefetchForCtx,
+      pinCtxPrefetch,
+      cancelHoverPrefetches,
+      clearCaches() {
+        cancelHoverPrefetches();
+        for (const e of Array.from(downloadEntries.values())) {
+          if (e.cleanupTimer) { clearTimeout(e.cleanupTimer); e.cleanupTimer = null; }
+          if (e.status === 'running') abortDownloadEntry(e);
+          else evictDownloadEntry(e);
+        }
+        downloadEntries.clear();
+        resolveCache.clear();
+      },
+      downloadEntryState: url => {
+        const e = downloadEntries.get(url);
+        return e ? { status: e.status, loaded: e.loaded, total: e.total, pinned: e.pinned } : null;
+      },
+      cacheSizes: () => ({ resolve: resolveCache.size, download: downloadEntries.size }),
       videoToGif,
       quantize,
       makeMapper,
