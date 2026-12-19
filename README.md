@@ -31,6 +31,7 @@
   `正在解析…`（不定进度条）→ `正在下载视频… 42%`（真实下载百分比）→ `正在取色… 67%` → `正在生成 GIF… 74%` → 完成后隐藏进度条并显示结果；失败会显示原因。
 - 点击 `保存视频` 后走同一套解析/下载进度（`正在解析…` → `正在下载视频… 42%`），**下载完成直接保存 `<作者>_<推文ID>.mp4`**，不转码、不写剪贴板，也不受 GIF 的保存/复制开关影响；完成 toast 为 `已保存 <文件名>.mp4`，任务卡带 `data-job-type="video"`、`data-state="done"`，失败为 `保存失败：<原因>`。
 - **画质选择（v0.9.4）**：普通视频推文点 `保存视频` 后若解析出多个 `video/mp4` 变体，会弹出居中的画质面板：最高画质置顶并标记，每项显示 `分辨率 · 码率 · 预计约 X MB / 体积未知`（按 `bitrate × duration_millis` 估算，并非真实文件大小），支持点击遮罩/取消按钮/Esc 关闭；GIF 推文或只有单一变体时不弹窗直接下载。预取仍会提前下载最高画质，选择最高画质可命中缓存，选择其他档位则下载对应变体。
+- **视频卡片解析（v0.9.5）**：部分带外链卡片的视频推文（`tweet-result` 返回 `card.binding_values.unified_card`、`mediaDetails` 为空）现在会从 `unified_card.string_value` 的 `media_entities[*].video_info` 提取 `video/mp4` 变体，与普通视频一样参与画质选择、预取和保存，修复这类推文点 `保存视频` 提示 `这条推文没有视频/GIF`。
 - **预取与缓存（v0.9.2）**：右键视频时若拿不到 DOM 直链（普通视频推文），后台立即预解析 `tweet-result`（小 JSON）；鼠标移到 `保存 GIF 图片` / `保存视频` 上时提前下载 mp4，点击后直接接管同一个进行中的请求，不重复发起接口/下载请求。同一 URL 的下载结果保留 60 秒（最多 3 条、总计约 32MB），同推文再次保存或 GIF/视频切换可直接复用；未点击就关闭菜单（Esc、点空白、选原生项、滚动）会中止未接管的悬停预下载，不弹提示也不缓存。
 - **403 处理**：下载地址返回 403 时先带 `Referer: https://x.com/` 重试一次；仍失败则在 x.com 页面上下文 `fetch`（`video.twimg.com` 允许跨域，且可能命中页面已缓存视频）；再失败则按变体/重新解析回退。预取阶段失败静默丢弃、不缓存，点击保存时会重新尝试。下载进度一旦超过 `maxMB` 会立即 abort 并提示 `视频超过 XMB 限制`，不再等完整文件下完。
 - **`tweet-result` 签名（v0.9.3）**：2026-12-19 起 X 要求 `cdn.syndication.twimg.com/tweet-result` 附带由推文 ID 派生的动态签名参数和 `Origin: https://platform.twitter.com`，否则一律返回 `403 {"error":"Forbidden."}`。脚本现在按 react-tweet PR #229 的 `getSignature(id)` 生成参数并附带该请求头，修复普通视频「保存视频」的 `推文接口返回 403`。
@@ -247,6 +248,7 @@ node dev/prefetch-test.cjs
 #    → 403 无 Referer 重试 → 页面 fetch 回退成功；预取失败不缓存，点击重新下载成功
 #    → 下载缓存复用（第二次 0 请求）、并发同 URL 只下载一次、LRU 上限 3 条
 #    → 进度超过 maxMB 立即 abort；解析失败不缓存并在点击时重试
+#    → unified_card 视频卡片（mediaDetails 为空、变体在 card.binding_values.unified_card）解析与画质面板
 
 # 4. 转码耗时基准（同一视频预热后跑 3 次，校验 SHA-256 与 v0.3.0 一致）
 node dev/bench.cjs
