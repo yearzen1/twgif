@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <title>twgif harness</title>
+  <style>
+    body { font-family: system-ui, sans-serif; padding: 24px; }
+    article { display: block; border: 1px solid #ddd; border-radius: 12px; padding: 12px; margin: 12px 0; }
+    video { width: 240px; height: 120px; background: #111; }
+    [role="group"] { margin-top: 8px; display: flex; gap: 8px; align-items: center; }
+
+    /* 模拟 X 原生右键菜单的 DOM 结构：role=menu > ... > role=menuitem（图标 span + 文字 div） */
+    .x-menu {
+      position: fixed; z-index: 9999; min-width: 200px; padding: 4px;
+      background: #fff; color: #0f1419; border: 0.5px solid rgba(0, 0, 0, 0.15);
+      border-radius: 12px; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .x-menu-inner { padding: 4px; }
+    .x-menuitem {
+      display: flex; align-items: center; gap: 8px; height: 30px; padding: 6px 10px;
+      border-radius: 21.6px; font-size: 13px; font-weight: 500; line-height: 16px;
+      cursor: pointer; color: #0f1419; background: transparent;
+    }
+    .x-menuitem[data-highlighted] { background: rgba(15, 20, 25, 0.1); }
+    .x-menuitem .ic { display: flex; flex-shrink: 0; }
+    .x-menuitem .ic svg { width: 18px; height: 18px; }
+    .x-menuitem .lbl { flex: 1; min-width: 0; }
+
+    /* 深色主题变体：验证 toast 跟随菜单换色 */
+    body.dark .x-menu { background: #000; color: #e7e9ea; border-color: rgba(255, 255, 255, 0.2); }
+    body.dark .x-menu .x-menuitem { color: #e7e9ea; }
+    body.dark .x-menu .x-menuitem[data-highlighted] { background: rgba(255, 255, 255, 0.12); }
+
+    #log { white-space: pre-wrap; color: #333; }
+  </style>
+</head>
+<body>
+  <h3>twgif 本地验证 harness</h3>
+
+  <article id="tweet-video">
+    <a href="/tctm52/status/2133203457381384649"><time>now</time></a>
+    <video id="video-a" muted playsinline></video>
+    <div role="group"><button type="button">reply</button></div>
+  </article>
+
+  <!-- 模拟“回复里引用带 GIF 的推文”：引用卡片自身没有操作栏，但有独立的状态链接 -->
+  <article id="tweet-quote">
+    <a href="/replyuser/status/2222222222222222222"><time>reply</time></a>
+    <div id="quote-card" role="link">
+      <a href="/quoteduser/status/3333333333333333333"><time>quoted</time></a>
+      <video id="video-quote" muted playsinline></video>
+    </div>
+    <div role="group"><button type="button">reply</button></div>
+  </article>
+
+  <article id="tweet-text">
+    <a href="/someone/status/1111111111111111111"><time>now</time></a>
+    <div role="group"><button type="button">reply</button></div>
+  </article>
+
+  <!-- 模拟 X 的右键菜单，由 harness 在右键视频时弹出 -->
+  <div id="x-menu" class="x-menu" role="menu" style="display:none">
+    <div class="x-menu-inner">
+      <div>
+        <div class="x-menuitem" role="menuitem" data-native="1">
+          <span class="ic">
+            <svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor" data-icon="icon-link" aria-hidden="true">
+              <path d="M14 3h7v7h-2V6.414l-9.293 9.293-1.414-1.414L17.586 5H14V3Z"></path>
+              <path d="M5 5h5V3H3v18h18v-7h-2v5H5V5Z"></path>
+            </svg>
+          </span>
+          <div class="lbl">复制 GIF 地址</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <pre id="log"></pre>
+
+  <script>
+    window.__TWGIF_TEST__ = true;
+    window.__log = (...a) => {
+      document.getElementById('log').textContent += a.join(' ') + '\n';
+    };
+    window.__errors = [];
+    window.addEventListener('error', e => window.__errors.push(String(e.message)));
+
+    const store = {};
+    window.GM_getValue = (k, d) => (k in store ? store[k] : d);
+    window.GM_setValue = (k, v) => { store[k] = v; };
+    window.GM_registerMenuCommand = (name) => { window.__log('menu:', name); };
+
+    // 真实 Tampermonkey 的 GM_xmlhttpRequest 不走页面 CORS；
+    // harness 里统一走本地 /__gm 代理模拟这一点（curl + 系统代理）。
+    window.__gmUrls = [];
+    window.GM_xmlhttpRequest = function (o) {
+      window.__gmUrls.push(o.url);
+      fetch('/__gm?url=' + encodeURIComponent(o.url))
+        .then(r => r.json())
+        .then(async env => {
+          if (env.error) {
+            if (o.onerror) o.onerror(new Error(env.error));
+            return;
+          }
+          const bin = atob(env.bodyBase64 || '');
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+
+          let response = bytes.buffer;
+          if (o.responseType === 'json') {
+            response = JSON.parse(new TextDecoder().decode(bytes));
+          } else if (o.responseType === 'text') {
+            response = new TextDecoder().decode(bytes);
+          }
+
+          // 模拟真实下载：arraybuffer 分 6 块触发 onprogress，便于验证进度条
+          if (o.responseType === 'arraybuffer') {
+            const total = bytes.length;
+            const steps = 6;
+            for (let s = 1; s <= steps; s++) {
+              if (s > 1) await new Promise(r => setTimeout(r, 110));
+              if (o.onprogress) {
+                o.onprogress({ loaded: Math.round(total * s / steps), total, lengthComputable: true });
+              }
+            }
+          } else if (o.onprogress) {
+            o.onprogress({ loaded: bytes.length, total: bytes.length, lengthComputable: true });
+          }
+
+          if (o.onload) {
+            o.onload({
+              status: env.status,
+              statusText: String(env.status),
+              response,
+              responseText: '',
+            });
+          }
+        })
+        .catch(err => {
+          if (o.onerror) o.onerror(err);
+        });
+    };
+
+    // ---- 模拟 X 的右键 GIF 菜单 ----
+    const menu = document.getElementById('x-menu');
+
+    // 模拟 Base UI：hover 原生项时加 data-highlighted（注入项的 userscript 自己会加）
+    const nativeItem = menu.querySelector('[data-native]');
+    nativeItem.addEventListener('mouseenter', () => nativeItem.setAttribute('data-highlighted', ''));
+    nativeItem.addEventListener('mouseleave', () => nativeItem.removeAttribute('data-highlighted'));
+
+    function closeMenu() {
+      menu.style.display = 'none';
+    }
+
+    function openMenu(x, y) {
+      menu.style.left = Math.min(x + 12, window.innerWidth - 240) + 'px';
+      menu.style.top = Math.min(y + 12, window.innerHeight - 120) + 'px';
+      menu.style.display = 'block';
+    }
+
+    // 每次打开都重置为只有原生“复制 GIF 地址”一项（模拟 React 重挂载）
+    window.__resetMenu = function () {
+      menu.querySelectorAll('[data-twgif-menu]').forEach(n => n.remove());
+    };
+
+    document.addEventListener('contextmenu', e => {
+      if (e.target.closest('#tweet-video, #tweet-quote')) {
+        window.__resetMenu();
+        openMenu(e.clientX, e.clientY);
+      } else {
+        closeMenu();
+      }
+    });
+
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape') closeMenu();
+    }, true);
+
+    document.addEventListener('mousedown', e => {
+      if (!e.target.closest('#x-menu')) closeMenu();
+    }, true);
+
+    window.__menuOpen = () => menu.style.display !== 'none';
+  </script>
+
+  <script src="../twgif.user.js"></script>
+
+  <script>
+    setTimeout(() => {
+      window.__ready = true;
+    }, 300);
+  </script>
+</body>
+</html>

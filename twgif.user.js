@@ -1,0 +1,1082 @@
+// ==UserScript==
+// @name         X 推文转 GIF
+// @namespace    https://github.com/yearzen1/twgif
+// @version      0.5.0
+// @description  在 X 的 GIF 右键菜单里添加“保存 GIF 图片”，浏览器内把推文动图转成真正的 GIF 下载
+// @author       yearzen1
+// @license      MIT
+// @match        https://x.com/*
+// @match        https://twitter.com/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @connect      cdn.syndication.twimg.com
+// @connect      video.twimg.com
+// @run-at       document-idle
+// ==/UserScript==
+
+// MIT License
+// Copyright (c) 2026 yearzen1
+// 完整许可证文本见同目录 LICENSE 文件。允许免费使用、复制、修改、合并、发布、分发、再许可及销售本软件副本，需保留版权与许可声明。
+
+(function () {
+  'use strict';
+
+  const DEFAULTS = { width: 480, fps: 12, maxSeconds: 10, maxMB: 80 };
+  let cfg = Object.assign({}, DEFAULTS, GM_getValue('twgif.config', {}));
+
+  /* ==================== GIF 编码器 ==================== */
+
+  // 中位切分量化，返回最多 maxColors 个 [r,g,b]
+  function quantize(samples, maxColors) {
+    if (!samples.length) return [[0, 0, 0]];
+
+    // 缓存每个色盒的通道跨度，只在切出子盒时重算；结果与每轮全量重扫一致
+    const boxRanges = box => {
+      let minR = 255, minG = 255, minB = 255, maxR = 0, maxG = 0, maxB = 0;
+      for (const p of box) {
+        if (p[0] < minR) minR = p[0];
+        if (p[0] > maxR) maxR = p[0];
+        if (p[1] < minG) minG = p[1];
+        if (p[1] > maxG) maxG = p[1];
+        if (p[2] < minB) minB = p[2];
+        if (p[2] > maxB) maxB = p[2];
+      }
+      return [maxR - minR, maxG - minG, maxB - minB];
+    };
+
+    const boxes = [{ items: samples.slice(), ranges: boxRanges(samples) }];
+
+    while (boxes.length < maxColors) {
+      let bestIdx = -1, bestRange = -1, bestCh = 0;
+
+      for (let i = 0; i < boxes.length; i++) {
+        const box = boxes[i];
+        if (box.items.length < 2) continue;
+        const range = box.ranges;
+        for (let c = 0; c < 3; c++) {
+          if (range[c] > bestRange) { bestRange = range[c]; bestIdx = i; bestCh = c; }
+        }
+      }
+
+      if (bestIdx < 0 || bestRange <= 0) break;
+
+      const items = boxes[bestIdx].items;
+      items.sort((a, b) => a[bestCh] - b[bestCh]);
+      const mid = items.length >> 1;
+      const left = items.slice(0, mid);
+      const right = items.slice(mid);
+      boxes.splice(bestIdx, 1,
+        { items: left, ranges: boxRanges(left) },
+        { items: right, ranges: boxRanges(right) });
+    }
+
+    return boxes.filter(b => b.items.length).map(({ items: box }) => {
+      let r = 0, g = 0, b = 0;
+      for (const p of box) { r += p[0]; g += p[1]; b += p[2]; }
+      return [Math.round(r / box.length), Math.round(g / box.length), Math.round(b / box.length)];
+    }).slice(0, maxColors);
+  }
+
+  // 最近色映射：5bit/通道缓存；map 供逐像素调用，cache/remap 供热循环内联查表
+  function makeMapper(palette) {
+    const cache = new Int16Array(32768).fill(-1);
+    const len = palette.length;
+
+    function remap(r, g, b) {
+      let best = 0, bestD = Infinity;
+      for (let i = 0; i < len; i++) {
+        const p = palette[i];
+        const dr = r - p[0], dg = g - p[1], db = b - p[2];
+        const d = dr * dr * 0.299 + dg * dg * 0.587 + db * db * 0.114;
+        if (d < bestD) { bestD = d; best = i; }
+      }
+      return best;
+    }
+
+    function map(r, g, b) {
+      const key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+      let idx = cache[key];
+      if (idx >= 0) return idx;
+      idx = remap(r, g, b);
+      cache[key] = idx;
+      return idx;
+    }
+    map.cache = cache;
+    map.remap = remap;
+    return map;
+  }
+
+  // 可复用的 LZW 哈希表（编码同步执行，不会重入）；16384 槽对应最多 4096 个词条
+  const LZW_HASH_SIZE = 16384;
+  const LZW_HASH_MASK = LZW_HASH_SIZE - 1;
+  const lzwKeys = new Int32Array(LZW_HASH_SIZE);
+  const lzwVals = new Int32Array(LZW_HASH_SIZE);
+
+  // GIF LZW 编码，返回原始字节（Uint8Array）
+  function lzwEncode(indices, minCodeSize) {
+    const clear = 1 << minCodeSize;
+    const eoi = clear + 1;
+    let codeSize = minCodeSize + 1;
+    let next = eoi + 1;
+    lzwKeys.fill(-1);
+
+    const out = new Uint8Array(indices.length * 2 + 4096);
+    let pos = 0, acc = 0, accBits = 0;
+
+    function emit(code) {
+      acc |= code << accBits;
+      accBits += codeSize;
+      while (accBits >= 8) {
+        out[pos++] = acc & 0xff;
+        acc >>>= 8;
+        accBits -= 8;
+      }
+    }
+
+    emit(clear);
+
+    let prefix = indices[0];
+    for (let i = 1; i < indices.length; i++) {
+      const k = indices[i];
+      const key = (prefix << 8) | k;
+      let h = (key ^ (key >> 10)) & LZW_HASH_MASK;
+
+      for (;;) {
+        const tk = lzwKeys[h];
+        if (tk === key) { prefix = lzwVals[h]; break; }
+        if (tk === -1) {
+          emit(prefix);
+
+          if (next === 4096) {
+            emit(clear);
+            lzwKeys.fill(-1);
+            next = eoi + 1;
+            codeSize = minCodeSize + 1;
+          } else {
+            if (next >= (1 << codeSize)) codeSize++;
+            lzwKeys[h] = key;
+            lzwVals[h] = next++;
+          }
+          prefix = k;
+          break;
+        }
+        h = (h + 1) & LZW_HASH_MASK;
+      }
+    }
+
+    emit(prefix);
+    emit(eoi);
+    if (accBits > 0) out[pos++] = acc & 0xff;
+    return out.subarray(0, pos);
+  }
+
+  class GifWriter {
+    constructor(width, height, palette) {
+      this.width = width;
+      this.height = height;
+      this.palette = palette;
+      let bits = 2;
+      while ((1 << bits) < palette.length) bits++;
+      this.bits = bits;
+      this._header = this.makeHeader();
+      this.parts = [this._header];
+    }
+
+    makeHeader() {
+      const pal = this.palette;
+      const bits = this.bits;
+      const size = 1 << bits;
+
+      const buf = [];
+      const str = s => { for (let i = 0; i < s.length; i++) buf.push(s.charCodeAt(i)); };
+
+      str('GIF89a');
+      buf.push(this.width & 0xff, (this.width >> 8) & 0xff);
+      buf.push(this.height & 0xff, (this.height >> 8) & 0xff);
+      buf.push(0x80 | 0x70 | (bits - 1)); // 全局色表 + 8bit 色深
+      buf.push(0, 0);
+
+      for (let i = 0; i < size; i++) {
+        const c = pal[i] || [0, 0, 0];
+        buf.push(c[0], c[1], c[2]);
+      }
+
+      // 无限循环
+      buf.push(0x21, 0xff, 0x0b);
+      str('NETSCAPE2.0');
+      buf.push(0x03, 0x01, 0x00, 0x00, 0x00);
+
+      return new Uint8Array(buf);
+    }
+
+    addFrame(indices, delayCs) {
+      const bits = this.bits;
+      const data = lzwEncode(indices, bits);
+      const blocks = Math.ceil(data.length / 255);
+      // 8 字节图形控制扩展 + 11 字节图像描述符/minCodeSize + 数据子块 + 结束 0
+      const out = new Uint8Array(19 + data.length + blocks + 1);
+      let o = 0;
+
+      // 图形控制扩展：disposal=1，无透明
+      out[o++] = 0x21; out[o++] = 0xf9; out[o++] = 0x04; out[o++] = 0x04;
+      out[o++] = delayCs & 0xff; out[o++] = (delayCs >> 8) & 0xff;
+      out[o++] = 0x00; out[o++] = 0x00;
+
+      // 图像描述符
+      out[o++] = 0x2c;
+      out[o++] = 0; out[o++] = 0; out[o++] = 0; out[o++] = 0;
+      out[o++] = this.width & 0xff; out[o++] = (this.width >> 8) & 0xff;
+      out[o++] = this.height & 0xff; out[o++] = (this.height >> 8) & 0xff;
+      out[o++] = 0x00;
+      out[o++] = bits;
+
+      for (let i = 0; i < data.length; i += 255) {
+        const n = Math.min(255, data.length - i);
+        out[o++] = n;
+        out.set(data.subarray(i, i + n), o);
+        o += n;
+      }
+      out[o++] = 0;
+
+      this.parts.push(out);
+    }
+
+    finish() {
+      this.parts.push(new Uint8Array([0x3b]));
+      let total = 0;
+      for (const p of this.parts) total += p.length;
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const p of this.parts) { out.set(p, off); off += p.length; }
+      return out;
+    }
+  }
+
+  /* ==================== 网络请求 ==================== */
+
+  function gmRequest(opts) {
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        timeout: 180000,
+        ...opts,
+        onload: resolve,
+        onerror: () => reject(new Error('网络请求失败')),
+        ontimeout: () => reject(new Error('请求超时')),
+      });
+    });
+  }
+
+  async function resolveMediaURL(id) {
+    const token = ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
+    const api = 'https://cdn.syndication.twimg.com/tweet-result?id=' + id +
+      '&token=' + token + '&lang=zh-cn';
+
+    const res = await gmRequest({ method: 'GET', url: api, responseType: 'json' });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error('推文接口返回 ' + res.status);
+    }
+
+    const data = res.response || {};
+    const variants = [];
+    for (const m of data.mediaDetails || []) {
+      const info = m.video_info;
+      for (const v of (info && info.variants) || []) {
+        if (v.content_type === 'video/mp4' && v.url) variants.push(v);
+      }
+    }
+    if (!variants.length) throw new Error('这条推文没有视频/GIF');
+
+    variants.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+    return variants[0].url;
+  }
+
+  // 优先用页面 <video> 上的直链：X 的动画 GIF 元素 src 就是 video.twimg.com/tweet_video/*.mp4，
+  // 可以跳过 tweet-result 接口请求；若播放器把 src 换成 blob:，还能从封面图推导同名 mp4。
+  function directVideoURL(video) {
+    try {
+      const isMp4 = u => typeof u === 'string' && /^https?:\/\//i.test(u) && /\.mp4(?:[?#]|$)/i.test(u);
+      if (isMp4(video.currentSrc)) return video.currentSrc;
+      if (isMp4(video.src)) return video.src;
+
+      const source = video.querySelector && video.querySelector('source[src]');
+      if (source && isMp4(source.src)) return source.src;
+
+      const poster = video.poster || '';
+      const m = poster.match(/\/tweet_video_thumb\/([A-Za-z0-9_-]+)/);
+      if (m) return 'https://video.twimg.com/tweet_video/' + m[1] + '.mp4';
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  /* ==================== 视频逐帧取样 ==================== */
+
+  function waitEvent(el, name, timeout, errName) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { cleanup(); reject(new Error(name + ' 超时')); }, timeout || 15000);
+      function on() { cleanup(); resolve(); }
+      function onErr() { cleanup(); reject(new Error(errName || '媒体元素报错')); }
+      function cleanup() {
+        el.removeEventListener(name, on);
+        if (errName) el.removeEventListener('error', onErr);
+        clearTimeout(timer);
+      }
+      el.addEventListener(name, on);
+      if (errName) el.addEventListener('error', onErr);
+    });
+  }
+
+  function seekTo(video, t) {
+    const target = Math.max(0, Math.min(t, video.duration - 0.001));
+    if (Math.abs(video.currentTime - target) < 0.0005) return Promise.resolve();
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { cleanup(); reject(new Error('跳帧超时')); }, 5000);
+      function on() { cleanup(); resolve(); }
+      function cleanup() { video.removeEventListener('seeked', on); clearTimeout(timer); }
+      video.addEventListener('seeked', on);
+      try { video.currentTime = target; } catch (e) { cleanup(); reject(e); }
+    });
+  }
+
+  // 多任务同时编码时让出事件循环，让另一个任务的 seeked 事件能派发；
+  // 单任务不 yield，保持基准耗时与输出不变。
+  function yieldToUI() {
+    if (typeof scheduler !== 'undefined' && scheduler && typeof scheduler.yield === 'function') {
+      return scheduler.yield();
+    }
+    return new Promise(resolve => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => { ch.port1.close(); resolve(); };
+      ch.port2.postMessage(0);
+    });
+  }
+
+  async function videoToGif(objectURL, onProgress, options) {
+    const cooperative = !!(options && options.cooperative);
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+    video.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;';
+    video.src = objectURL;
+    document.body.appendChild(video);
+
+    try {
+      await waitEvent(video, 'loadeddata', 20000, '视频解码失败');
+      if (!isFinite(video.duration) || video.duration <= 0) throw new Error('读不到视频时长');
+
+      const duration = Math.min(video.duration, cfg.maxSeconds);
+      const fps = Math.max(2, Math.min(30, cfg.fps));
+      const totalFrames = Math.max(1, Math.floor(duration * fps));
+
+      let w = Math.max(80, Math.min(1080, cfg.width));
+      w = Math.round(w / 2) * 2;
+      const h = Math.max(2, Math.round(video.videoHeight * w / video.videoWidth));
+
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+      // 提前发起 seek，并挂空 catch：即使后续编码抛错也不会产生未处理的 rejection
+      const startSeek = t => {
+        const p = seekTo(video, t);
+        p.catch(() => {});
+        return p;
+      };
+
+      // 第一遍：抽样取色；每次取完像素就发起下一次 seek，与采样/回调/量化重叠
+      let samples = [];
+      const sampleCount = Math.min(totalFrames, 6);
+      const sampleTime = i => (i + 0.5) * duration / sampleCount;
+      let pendingSeek = startSeek(sampleTime(0));
+      for (let i = 0; i < sampleCount; i++) {
+        await pendingSeek;
+        ctx.drawImage(video, 0, 0, w, h);
+        const px = ctx.getImageData(0, 0, w, h).data;
+
+        // 最后一次采样后直接预取编码首帧，让量化/建表耗时掩盖这次 seek
+        pendingSeek = startSeek(i + 1 < sampleCount ? sampleTime(i + 1) : 0);
+
+        for (let p = 0; p < px.length; p += 128) {
+          samples.push([px[p], px[p + 1], px[p + 2]]);
+        }
+        onProgress('palette', i + 1, sampleCount);
+      }
+
+      if (samples.length > 15000) {
+        const step = samples.length / 15000;
+        const out = [];
+        for (let i = 0; i < 15000; i++) out.push(samples[Math.floor(i * step)]);
+        samples = out;
+      }
+
+      const palette = quantize(samples, 256);
+      if (cooperative) await yieldToUI();
+      const map = makeMapper(palette);
+      const mapCache = map.cache;
+      const mapRemap = map.remap;
+      const writer = new GifWriter(w, h, palette);
+      const delay = Math.max(2, Math.round(100 / fps));
+
+      // 第二遍：逐帧编码；画完当前帧就 seek 下一帧，把 seek 延迟藏在映射/LZW 编码期间
+      const frameSize = w * h;
+      for (let i = 0; i < totalFrames; i++) {
+        await pendingSeek;
+        ctx.drawImage(video, 0, 0, w, h);
+        const px = ctx.getImageData(0, 0, w, h).data;
+
+        pendingSeek = i + 1 < totalFrames ? startSeek((i + 1) / fps) : null;
+
+        // 内联最近色缓存查表，避免 600 万次函数调用
+        const indices = new Uint8Array(frameSize);
+        for (let p = 0, q = 0; q < frameSize; p += 4, q++) {
+          const r = px[p], g = px[p + 1], b = px[p + 2];
+          const key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+          let idx = mapCache[key];
+          if (idx < 0) {
+            idx = mapRemap(r, g, b);
+            mapCache[key] = idx;
+          }
+          indices[q] = idx;
+        }
+        writer.addFrame(indices, delay);
+        onProgress('encode', i + 1, totalFrames);
+        if (cooperative) await yieldToUI();
+      }
+
+      return writer.finish();
+    } finally {
+      video.removeAttribute('src');
+      video.load();
+      video.remove();
+    }
+  }
+
+  /* ==================== 下载 ==================== */
+
+  // 同一页面连续触发自动下载会被 Chrome 拦截/弹权限提示，串行并拉开间隔
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  let downloadChain = Promise.resolve();
+
+  function saveBlob(blob, filename) {
+    const run = downloadChain.then(async () => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        URL.revokeObjectURL(a.href);
+        a.remove();
+      }, 15000);
+      await sleep(400);
+    });
+    downloadChain = run.catch(() => {});
+    return run;
+  }
+
+  /* ==================== 推文定位 ==================== */
+
+  function cleanAuthor(name) {
+    return String(name || '').replace(/[^\w]/g, '') || 'x';
+  }
+
+  // 解析 /<author>/status/<id>（兼容 /video/1、/photo/1、绝对地址与 query）
+  function parseStatusLink(link) {
+    const href = link && (link.getAttribute ? link.getAttribute('href') : link);
+    const m = String(href || '').match(/\/([^/?#]+)\/status(?:es)?\/(\d+)(?:[/?#]|$)/);
+    if (!m) return null;
+    return { id: m[2], author: cleanAuthor(m[1]) };
+  }
+
+  function pageTweetTarget() {
+    const pathname = (typeof location !== 'undefined' && location.pathname) || '';
+    const m = pathname.match(/^\/([^/]+)\/status(?:es)?\/(\d+)/);
+    if (m) return { id: m[2], author: cleanAuthor(m[1]) };
+    const m2 = pathname.match(/\/status(?:es)?\/(\d+)/);
+    return m2 ? { id: m2[1], author: 'x' } : null;
+  }
+
+  // 从 video 收集候选推文，按“离视频由近到远”排序：
+  // 1) 包裹 video 的链接；2) 各层祖先里的 /status/ 链接（同一祖先内按 DOM 顺序）；
+  // 3) 当前页面 URL。引用推文卡片通常没有自己的 [role="group"]，但其卡片内（或包裹视频的
+  // <a>）有指向被引用推文的状态链接，因此第一个候选就是被引用推文，而不是外层回复。
+  function collectTweetTargets(video) {
+    const out = [];
+    const seen = new Set();
+    const add = t => {
+      if (t && t.id && !seen.has(t.id)) {
+        seen.add(t.id);
+        out.push({ id: t.id, author: t.author || 'x' });
+      }
+    };
+
+    try {
+      if (video.closest) add(parseStatusLink(video.closest('a[href*="/status/"]')));
+    } catch (e) { /* ignore */ }
+
+    let el = video.parentElement;
+    for (let depth = 0; el && el !== document.body && el !== document.documentElement && depth < 40; depth++, el = el.parentElement) {
+      if (!el.querySelectorAll) continue;
+      const links = el.querySelectorAll('a[href*="/status/"]');
+      for (let i = 0; i < links.length; i++) add(parseStatusLink(links[i]));
+    }
+
+    add(pageTweetTarget());
+    return out;
+  }
+
+  /* ==================== 右键菜单注入 ==================== */
+
+  let lastCtx = null;      // { id, author, candidates, videoURL, video }
+  let menuTheme = null;    // { bg, fg, border } 取自 X 菜单本身，toast 复用
+
+  function isVisible(el) {
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const cs = getComputedStyle(el);
+    return cs.visibility !== 'hidden' && cs.display !== 'none';
+  }
+
+  // 右键落点常被视频上层的按钮/遮罩挡住，所以用 elementsFromPoint 找光标下的 video
+  function findVideoAtPoint(x, y, target) {
+    if (typeof document.elementsFromPoint === 'function') {
+      const els = document.elementsFromPoint(x, y);
+      for (const el of els) {
+        if (!el || el.nodeType !== 1) continue;
+        if (el.tagName === 'VIDEO') return el;
+        if (el.querySelectorAll) {
+          const vids = el.querySelectorAll('video');
+          if (vids.length === 1) {
+            const r = vids[0].getBoundingClientRect();
+            if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return vids[0];
+          }
+        }
+      }
+    }
+    if (target && target.closest) {
+      const art = target.closest('article');
+      if (art) {
+        const v = art.querySelector('video');
+        if (v) return v;
+      }
+    }
+    return null;
+  }
+
+  function downloadIconSVG() {
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('xmlns', NS);
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '1em');
+    svg.setAttribute('height', '1em');
+    svg.setAttribute('fill', 'currentColor');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('data-icon', 'icon-download');
+    svg.setAttribute('display', 'flex');
+    const path = document.createElementNS(NS, 'path');
+    path.setAttribute('d',
+      'M11 3a1 1 0 0 1 2 0v9.586l2.293-2.293a1 1 0 0 1 1.414 1.414l-4 4a1 1 0 0 1-1.414 0l-4-4a1 1 0 1 1 1.414-1.414L11 12.586V3Z' +
+      'm-8 12a1 1 0 0 1 1 1v2h14v-2a1 1 0 1 1 2 0v3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1Z');
+    svg.appendChild(path);
+    return svg;
+  }
+
+  // 克隆 X 原生“复制 GIF 地址”菜单项，保留全部 Tailwind 类，只换图标和文字
+  // ctx 在注入时快照，避免菜单 A 还开着时右键 B 导致 A 的点击用错推文
+  function makeMenuItem(copyItem, ctx) {
+    const item = copyItem.cloneNode(true);
+    item.removeAttribute('id');
+    item.setAttribute('data-twgif-menu', '1');
+
+    const label = Array.from(item.querySelectorAll('div'))
+      .find(d => (d.textContent || '').includes('复制 GIF 地址'));
+    if (label) {
+      label.textContent = '保存 GIF 图片';
+    } else {
+      item.textContent = '保存 GIF 图片';
+    }
+
+    const icon = downloadIconSVG();
+    const holder = item.querySelector('span');
+    if (holder) {
+      const old = holder.querySelector('svg');
+      if (old) old.replaceWith(icon);
+      else holder.appendChild(icon);
+    } else {
+      item.insertBefore(icon, item.firstChild);
+    }
+
+    // 克隆节点不会进 Base UI 的高亮状态，手动补 data-highlighted 让原生 hover 样式生效
+    const highlight = () => item.setAttribute('data-highlighted', '');
+    const unhighlight = () => item.removeAttribute('data-highlighted');
+    item.addEventListener('mouseenter', highlight);
+    item.addEventListener('mouseleave', unhighlight);
+    item.addEventListener('focus', highlight);
+    item.addEventListener('blur', unhighlight);
+
+    item.addEventListener('click', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      closeXMenu();
+      if (!ctx || !ctx.id) {
+        toast('未找到推文信息', 3000);
+        return;
+      }
+      enqueueGifJob(ctx);
+    });
+    item.addEventListener('keydown', e => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        item.click();
+      }
+    });
+
+    return item;
+  }
+
+  function captureTheme(menu, item) {
+    try {
+      const ms = getComputedStyle(menu);
+      const is = getComputedStyle(item);
+      menuTheme = { bg: ms.backgroundColor, fg: is.color, border: ms.borderColor };
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  function enhanceMenus() {
+    if (!lastCtx) return;
+    document.querySelectorAll('[role="menu"]').forEach(menu => {
+      if (!isVisible(menu)) return;
+      const copyItem = Array.from(menu.querySelectorAll('[role="menuitem"]'))
+        .find(it => (it.textContent || '').includes('复制 GIF 地址'));
+      if (!copyItem) return;
+      if (menu.querySelector('[data-twgif-menu="1"]')) return;
+      const parent = copyItem.parentElement;
+      if (!parent) return;
+
+      captureTheme(menu, copyItem);
+      parent.appendChild(makeMenuItem(copyItem, lastCtx));
+    });
+  }
+
+  function closeXMenu() {
+    const targets = [document.activeElement, document, document.body];
+    for (const t of targets) {
+      if (!t || typeof t.dispatchEvent !== 'function') continue;
+      t.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'Escape', code: 'Escape', keyCode: 27, which: 27,
+        bubbles: true, cancelable: true,
+      }));
+    }
+  }
+
+  document.addEventListener('contextmenu', e => {
+    try {
+      const video = findVideoAtPoint(e.clientX, e.clientY, e.target);
+      if (!video) {
+        lastCtx = null;
+        return;
+      }
+
+      const targets = collectTweetTargets(video);
+      const primary = targets[0] || null;
+
+      lastCtx = primary ? {
+        id: primary.id,
+        author: primary.author,
+        candidates: targets,
+        videoURL: directVideoURL(video),
+        video,
+      } : null;
+      setTimeout(enhanceMenus, 30);
+      setTimeout(enhanceMenus, 150);
+      setTimeout(enhanceMenus, 450);
+    } catch (err) {
+      console.error('[twgif] contextmenu', err);
+    }
+  }, true);
+
+  /* ==================== 进度提示 ==================== */
+
+  let toastStackEl = null;
+  let noticeCard = null;
+
+  function isDarkColor(color) {
+    const m = String(color || '').match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?/i);
+    if (!m) return false;
+    const alpha = m[4] === undefined ? 1 : parseFloat(m[4]);
+    if (alpha < 0.5) return false;
+    return 0.299 * Number(m[1]) + 0.587 * Number(m[2]) + 0.114 * Number(m[3]) < 128;
+  }
+
+  // 所有卡片共用的底部堆叠容器：卡片自上而下排列，容器锚定底部居中
+  function ensureToastStack() {
+    if (toastStackEl && toastStackEl.isConnected) return toastStackEl;
+    toastStackEl = document.createElement('div');
+    toastStackEl.id = 'twgif-toasts';
+    toastStackEl.setAttribute('data-twgif-toasts', '1');
+    toastStackEl.style.cssText = [
+      'position:fixed;left:50%;bottom:48px;transform:translateX(-50%);',
+      'z-index:2147483647;display:flex;flex-direction:column;gap:8px;',
+      'align-items:center;pointer-events:none;',
+    ].join('');
+    document.body.appendChild(toastStackEl);
+    return toastStackEl;
+  }
+
+  function applyCardTheme(card) {
+    const bg = menuTheme && menuTheme.bg && menuTheme.bg !== 'rgba(0, 0, 0, 0)'
+      ? menuTheme.bg : '#ffffff';
+    const fg = menuTheme && menuTheme.fg ? menuTheme.fg : '#0f1419';
+    const bd = menuTheme && menuTheme.border ? menuTheme.border : 'rgba(0,0,0,0.15)';
+
+    card.el.style.background = bg;
+    card.el.style.color = fg;
+    card.el.style.border = '1px solid ' + bd;
+    card.trackEl.style.background = isDarkColor(bg)
+      ? 'rgba(255,255,255,0.18)'
+      : 'rgba(15,20,25,0.10)';
+  }
+
+  // 每个任务一张独立卡片；opts.id 用于单例通知卡（#twgif-toast），opts.job 用于任务卡
+  function createToastCard(opts) {
+    const o = opts || {};
+    const el = document.createElement('div');
+    if (o.id) el.id = o.id;
+    el.setAttribute('data-twgif-toast', '1');
+    el.setAttribute('data-mode', 'hidden');
+    el.setAttribute('role', 'status');
+    el.setAttribute('aria-live', 'polite');
+    if (o.job) {
+      el.setAttribute('data-twgif-job', String(o.job));
+      el.setAttribute('data-state', 'queued');
+    }
+    el.style.cssText = [
+      'box-sizing:border-box;min-width:240px;max-width:min(360px,80vw);',
+      'padding:10px 14px 12px;border-radius:16px;',
+      'box-shadow:0 4px 14px rgba(0,0,0,.18);',
+      'pointer-events:none;opacity:1;transition:opacity .22s ease;',
+      'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;',
+      'font-size:13px;font-weight:500;line-height:17px;',
+    ].join('');
+
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;min-width:0;';
+
+    const labelEl = document.createElement('span');
+    labelEl.style.cssText = 'flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+
+    const pctEl = document.createElement('span');
+    pctEl.style.cssText = 'flex:0 0 auto;display:none;opacity:.65;font-variant-numeric:tabular-nums;';
+
+    row.appendChild(labelEl);
+    row.appendChild(pctEl);
+
+    const trackEl = document.createElement('div');
+    trackEl.setAttribute('role', 'progressbar');
+    trackEl.setAttribute('aria-valuemin', '0');
+    trackEl.setAttribute('aria-valuemax', '100');
+    trackEl.style.cssText = [
+      'position:relative;display:none;height:4px;margin-top:8px;',
+      'border-radius:9999px;overflow:hidden;',
+    ].join('');
+
+    const fillEl = document.createElement('div');
+    fillEl.style.cssText = [
+      'height:100%;width:0%;border-radius:9999px;background:#1d9bf0;',
+      'will-change:transform;',
+    ].join('');
+    trackEl.appendChild(fillEl);
+
+    el.appendChild(row);
+    el.appendChild(trackEl);
+
+    const card = { el, labelEl, pctEl, trackEl, fillEl, anim: null, timer: null };
+
+    card.stopAnim = () => {
+      if (!card.anim) return;
+      try { card.anim.cancel(); } catch (e) { /* ignore */ }
+      card.anim = null;
+    };
+
+    // progress: 省略/null → 不显示进度条；'indeterminate' → 不定进度滑动；0–100 → 百分比进度条
+    card.set = (text, progress) => {
+      applyCardTheme(card);
+      card.labelEl.textContent = text;
+
+      if (typeof progress === 'number' && isFinite(progress)) {
+        const pct = Math.max(0, Math.min(100, Math.round(progress)));
+        el.dataset.mode = 'determinate';
+        trackEl.style.display = 'block';
+        trackEl.setAttribute('aria-valuenow', String(pct));
+        card.stopAnim();
+        fillEl.style.transform = 'none';
+        fillEl.style.width = pct + '%';
+        pctEl.textContent = pct + '%';
+        pctEl.style.display = '';
+      } else if (progress === 'indeterminate') {
+        el.dataset.mode = 'indeterminate';
+        trackEl.style.display = 'block';
+        trackEl.removeAttribute('aria-valuenow');
+        pctEl.style.display = 'none';
+        pctEl.textContent = '';
+        fillEl.style.width = '35%';
+        if (!card.anim && typeof fillEl.animate === 'function') {
+          card.anim = fillEl.animate(
+            [{ transform: 'translateX(-100%)' }, { transform: 'translateX(290%)' }],
+            { duration: 1100, iterations: Infinity, easing: 'ease-in-out' }
+          );
+        }
+      } else {
+        el.dataset.mode = 'hidden';
+        trackEl.style.display = 'none';
+        trackEl.removeAttribute('aria-valuenow');
+        pctEl.style.display = 'none';
+        pctEl.textContent = '';
+        card.stopAnim();
+        fillEl.style.transform = 'none';
+        fillEl.style.width = '0%';
+      }
+
+      el.style.display = 'block';
+      el.style.opacity = '1';
+      clearTimeout(card.timer);
+      card.timer = null;
+    };
+
+    // remove=true 用于任务卡：淡出后从堆叠里移除，避免卡片越积越多
+    card.hideAfter = (ms, remove) => {
+      clearTimeout(card.timer);
+      card.timer = setTimeout(() => {
+        el.style.opacity = '0';
+        card.timer = setTimeout(() => {
+          el.style.display = 'none';
+          if (remove) el.remove();
+        }, 220);
+      }, ms);
+    };
+
+    ensureToastStack().appendChild(el);
+    return card;
+  }
+
+  function ensureNoticeCard() {
+    if (noticeCard && noticeCard.el.isConnected) return noticeCard;
+    noticeCard = createToastCard({ id: 'twgif-toast' });
+    return noticeCard;
+  }
+
+  // 一次性提示（未找到推文 / 队列已满等），复用单例 #twgif-toast，行为与旧版一致
+  function toast(text, hideAfterMs, progress) {
+    const card = ensureNoticeCard();
+    card.set(text, progress);
+    if (hideAfterMs) card.hideAfter(hideAfterMs, false);
+  }
+
+  /* ==================== 下载任务 ==================== */
+
+  const MAX_JOBS = 2;        // 同时运行的任务数
+  const MAX_QUEUE = 10;      // 排队上限，防止连点堆内存
+  const activeJobs = new Set();
+  const jobQueue = [];
+  let jobSeq = 0;
+
+  function syncQueueCards() {
+    for (let i = 0; i < jobQueue.length; i++) {
+      jobQueue[i].card.set('排队中 · 前面还有 ' + (i + 1) + ' 个任务', null);
+    }
+  }
+
+  function pumpJobs() {
+    while (activeJobs.size < MAX_JOBS && jobQueue.length) {
+      const job = jobQueue.shift();
+      activeJobs.add(job);
+      job.card.el.setAttribute('data-state', 'running');
+      runJob(job);
+    }
+    syncQueueCards();
+  }
+
+  function enqueueGifJob(ctx) {
+    if (!ctx || !ctx.id) {
+      toast('未找到推文信息', 3000);
+      return null;
+    }
+    if (activeJobs.size + jobQueue.length >= MAX_JOBS + MAX_QUEUE) {
+      toast('任务队列已满，请稍候', 2500);
+      return null;
+    }
+
+    const seq = ++jobSeq;
+    const job = { seq, ctx, card: createToastCard({ job: seq }) };
+    job.card.set('排队中…', null);
+    jobQueue.push(job);
+    pumpJobs();
+    return job;
+  }
+
+  // 兼容旧入口（测试与外部调用）
+  function runGifJob(ctx) {
+    return enqueueGifJob(ctx);
+  }
+
+  async function runJob(job) {
+    const ctx = job.ctx;
+    const card = job.card;
+    let target = { id: ctx.id, author: cleanAuthor(ctx.author) };
+    let objectURL = null;
+
+    const downloadVideo = async url => {
+      card.set('正在下载视频…', 0);
+      const res = await gmRequest({
+        method: 'GET',
+        url,
+        responseType: 'arraybuffer',
+        onprogress: e => {
+          if (e && e.total > 0) {
+            card.set('正在下载视频…', e.loaded / e.total * 100);
+          } else {
+            card.set('正在下载视频…', 'indeterminate');
+          }
+        },
+      });
+      if (res.status < 200 || res.status >= 300) throw new Error('视频下载失败 ' + res.status);
+      return res.response;
+    };
+
+    try {
+      let videoBuffer = null;
+
+      // 点击时再读一次 DOM：右键瞬间引用卡片可能还在懒加载，src/poster 稍后才就绪
+      const liveVideoURL = (ctx.video && ctx.video.isConnected && directVideoURL(ctx.video)) ||
+        ctx.videoURL || null;
+      if (liveVideoURL) {
+        // 有 DOM 直链时直接下载，省掉 tweet-result 接口（约 0.9–1.3s）
+        try {
+          videoBuffer = await downloadVideo(liveVideoURL);
+        } catch (err) {
+          console.warn('[twgif] 直链下载失败，回退接口解析', err);
+        }
+      }
+
+      if (!videoBuffer) {
+        card.set('正在解析…', 'indeterminate');
+        const rawCandidates = Array.isArray(ctx.candidates) && ctx.candidates.length
+          ? ctx.candidates
+          : [{ id: ctx.id, author: ctx.author }];
+        const candidates = rawCandidates.filter(c => c && c.id);
+        let resolvedURL = null;
+        let lastErr = null;
+        for (const cand of candidates) {
+          try {
+            resolvedURL = await resolveMediaURL(cand.id);
+            target = { id: String(cand.id), author: cleanAuthor(cand.author) };
+            break;
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+        if (!resolvedURL) throw lastErr || new Error('这条推文没有视频/GIF');
+        videoBuffer = await downloadVideo(resolvedURL);
+      }
+
+      const videoBlob = new Blob([videoBuffer], { type: 'video/mp4' });
+      if (videoBlob.size > cfg.maxMB * 1024 * 1024) {
+        throw new Error('视频超过 ' + cfg.maxMB + 'MB 限制');
+      }
+
+      objectURL = URL.createObjectURL(videoBlob);
+      const gif = await videoToGif(objectURL, (stage, done, total) => {
+        if (stage === 'palette') {
+          card.set('正在取色…', done / total * 100);
+        } else {
+          card.set('正在生成 GIF…', done / total * 100);
+        }
+      }, { cooperative: activeJobs.size > 1 });
+
+      const filename = target.author + '_' + target.id + '.gif';
+      await saveBlob(new Blob([gif], { type: 'image/gif' }), filename);
+      card.set('已保存 ' + filename, null);
+      card.el.setAttribute('data-state', 'done');
+      card.hideAfter(3000, true);
+    } catch (err) {
+      console.error('[twgif]', err);
+      card.set('生成失败：' + String((err && err.message) || err), null);
+      card.el.setAttribute('data-state', 'failed');
+      card.hideAfter(5000, true);
+    } finally {
+      if (objectURL) URL.revokeObjectURL(objectURL);
+      activeJobs.delete(job);
+      pumpJobs();
+    }
+  }
+
+  /* ==================== 设置 ==================== */
+
+  GM_registerMenuCommand('设置 GIF 参数', () => {
+    const w = parseInt(prompt('GIF 宽度（像素，建议 320–720）', String(cfg.width)), 10);
+    if (!w || w < 80) return;
+    const f = parseInt(prompt('帧率（建议 8–20）', String(cfg.fps)), 10);
+    if (!f || f < 2) return;
+    const s = parseFloat(prompt('最长截取秒数', String(cfg.maxSeconds)));
+    if (!s || s <= 0) return;
+    const m = parseFloat(prompt('视频体积上限（MB）', String(cfg.maxMB)));
+    if (!m || m <= 0) return;
+
+    cfg = {
+      width: Math.min(1080, w),
+      fps: Math.min(30, f),
+      maxSeconds: Math.min(60, s),
+      maxMB: Math.min(500, m),
+    };
+    GM_setValue('twgif.config', cfg);
+    alert('已保存：' + cfg.width + 'px / ' + cfg.fps + 'fps / ' + cfg.maxSeconds + 's');
+  });
+
+  /* ==================== 启动 ==================== */
+
+  if (typeof window !== 'undefined' && window.__TWGIF_TEST__) {
+    window.__twgif = {
+      resolveMediaURL,
+      directVideoURL,
+      videoToGif,
+      quantize,
+      makeMapper,
+      GifWriter,
+      lzwEncode,
+      parseStatusLink,
+      collectTweetTargets,
+      enhanceMenus,
+      runGifJob,
+      enqueueGifJob,
+      toast,
+      MAX_JOBS,
+      activeJobCount: () => activeJobs.size,
+      queuedJobCount: () => jobQueue.length,
+      get cfg() { return cfg; },
+      get lastCtx() { return lastCtx; },
+    };
+  }
+
+  let menuTimer = null;
+  new MutationObserver(() => {
+    if (!lastCtx || menuTimer) return;
+    menuTimer = setTimeout(() => {
+      menuTimer = null;
+      enhanceMenus();
+    }, 60);
+  }).observe(document.documentElement, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['data-open'],
+  });
+})();
