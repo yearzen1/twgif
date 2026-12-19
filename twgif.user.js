@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X 推文转 GIF
 // @namespace    https://github.com/yearzen1/twgif
-// @version      0.9.0
-// @description  在 X 的 GIF 右键菜单里添加“保存 GIF 图片”，浏览器内把推文动图转成真正的 GIF 下载，并在完成后自动写入剪贴板
+// @version      0.9.1
+// @description  在 X 的 GIF/视频右键菜单里添加“保存 GIF 图片”和“保存视频”：GIF 转码后写入剪贴板（可选保存文件），视频直接保存 mp4
 // @author       yearzen1
 // @license      MIT
 // @match        https://x.com/*
