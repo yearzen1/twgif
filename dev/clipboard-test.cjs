@@ -135,9 +135,9 @@ function startServer() {
     '第二次切换应重新开启并持久化');
   assert(/开启/.test(toggle.on.alert || ''), '开启时应 alert 提示已开启，实际: ' + toggle.on.alert);
 
-  // 6) 关闭后：模拟持久化配置重新加载，默认关闭状态生效
+  // 6) 关闭后：经 GM_setValue 持久化，重新加载页面后关闭状态应生效
   await page.evaluate(() => {
-    window.__store['twgif.copy'] = { enabled: false };
+    window.__menuCommands['切换自动复制到剪贴板']();
   });
   await page.reload();
   await page.waitForFunction('window.__ready === true', null, { timeout: 15000 });
