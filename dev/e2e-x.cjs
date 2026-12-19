@@ -275,16 +275,24 @@ async function rightClickGifAndWait(page, index, label) {
   assert(menu && menu.visible !== false, '右键 GIF 应弹出 X 菜单');
   const texts = menu.items.map(i => i.text);
   assert(texts[0] === '复制 GIF 地址', '第一项应为原生“复制 GIF 地址”，实际: ' + texts.join(' | '));
-  assert(texts[1] === '保存 GIF 图片', '第二项应为注入的“保存 GIF 图片”');
-  assert(menu.items[1].injected, '注入项应有 data-twgif-menu=1');
-  assert(menu.items[1].iconViewBox === '0 0 24 24', '注入项应有 24x24 下载图标');
+  assert(texts[1] === '保存 GIF 图片', '第二项应为注入的“保存 GIF 图片”，实际: ' + texts.join(' | '));
+  assert(texts[2] === '保存视频', '第三项应为注入的“保存视频”，实际: ' + texts.join(' | '));
+  assert(menu.items[1].injected, 'GIF 注入项应有 data-twgif-menu=1');
+  assert(menu.items[2].injected === false, '保存视频项使用自己的 data-twgif-menu=video');
+  assert((await page.evaluate(() => document.querySelector('[data-twgif-menu="video"]').getAttribute('data-twgif-menu'))) === 'video',
+    '保存视频项应带 data-twgif-menu=video');
+  assert(menu.items[1].iconViewBox === null && menu.items[2].iconViewBox === null,
+    '真实 X 原生项无图标时，注入项也不应额外加图标（保持与原生一致）');
 
-  const n = menu.items[0], inj = menu.items[1];
+  const n = menu.items[0], inj = menu.items[1], vid = menu.items[2];
   const sameKeys = ['height', 'padding', 'radius', 'fontSize', 'fontWeight', 'lineHeight', 'color', 'gap', 'margin', 'iconW', 'iconH'];
   const diffs = sameKeys.filter(k => n[k] !== inj[k]);
+  const diffsV = sameKeys.filter(k => n[k] !== vid[k]);
   console.log('style diffs native vs injected:', JSON.stringify(diffs.map(k => ({ k, native: n[k], injected: inj[k] }))));
-  console.log('class identical:', n.cls === inj.cls);
-  assert(diffs.length === 0, '注入项计算样式应与原生项一致: ' + diffs.join(','));
+  console.log('style diffs native vs video item:', JSON.stringify(diffsV.map(k => ({ k, native: n[k], video: vid[k] }))));
+  console.log('class identical:', n.cls === inj.cls, n.cls === vid.cls);
+  assert(diffs.length === 0, 'GIF 注入项计算样式应与原生项一致: ' + diffs.join(','));
+  assert(diffsV.length === 0, '保存视频项计算样式应与原生项一致: ' + diffsV.join(','));
 
   // 3) hover 高亮与原生一致
   const nativeLoc = page.locator('[role="menuitem"]', { hasText: '复制 GIF 地址' }).first();
@@ -295,9 +303,13 @@ async function rightClickGifAndWait(page, index, label) {
   await injLoc.hover();
   await page.waitForTimeout(350);
   const injHover = await injLoc.evaluate(el => ({ bg: getComputedStyle(el).backgroundColor, hl: el.hasAttribute('data-highlighted') }));
-  console.log('hover native:', JSON.stringify(nativeHover), 'injected:', JSON.stringify(injHover));
-  assert(injHover.hl && nativeHover.hl, 'hover 时两项都应有 data-highlighted');
-  assert(injHover.bg === nativeHover.bg, 'hover 背景应与原生一致');
+  const vidLoc = page.locator('[data-twgif-menu="video"]');
+  await vidLoc.hover();
+  await page.waitForTimeout(350);
+  const vidHover = await vidLoc.evaluate(el => ({ bg: getComputedStyle(el).backgroundColor, hl: el.hasAttribute('data-highlighted') }));
+  console.log('hover native:', JSON.stringify(nativeHover), 'injected:', JSON.stringify(injHover), 'video:', JSON.stringify(vidHover));
+  assert(injHover.hl && vidHover.hl && nativeHover.hl, 'hover 时三项都应有 data-highlighted');
+  assert(injHover.bg === nativeHover.bg && vidHover.bg === nativeHover.bg, 'hover 背景应与原生一致');
   assert(nativeHover.bg !== 'rgba(0, 0, 0, 0)', 'hover 应有可见高亮');
 
   // 截图：菜单自身 + 周边留白
@@ -312,7 +324,7 @@ async function rightClickGifAndWait(page, index, label) {
   await page.screenshot({ path: shot, clip });
   console.log('screenshot saved:', shot, JSON.stringify(clip));
 
-  // 4) Escape 关菜单 → 重新右键，仍只有 2 项（不重复注入）
+  // 4) Escape 关菜单 → 重新右键，仍只有 3 项（不重复注入）
   await page.keyboard.press('Escape');
   await page.waitForTimeout(400);
   const afterEsc = await page.evaluate(readXMenu);
@@ -323,7 +335,7 @@ async function rightClickGifAndWait(page, index, label) {
   console.log('re-open right-click ok, attempts:', rc2.attempt);
   const menu2 = await page.evaluate(readXMenu);
   console.log('re-open texts:', menu2.items.map(i => i.text).join(' | '));
-  assert(menu2.items.length === 2, '重新右键后仍应只有 2 项');
+  assert(menu2.items.length === 3, '重新右键后仍应只有 3 项');
 
   const lastCtx = await page.evaluate(() => {
     const c = window.__twgif && window.__twgif.lastCtx;

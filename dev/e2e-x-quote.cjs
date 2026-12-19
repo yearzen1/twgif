@@ -201,8 +201,8 @@ async function rightClickQuotedGifAndWait(page) {
     };
   });
   console.log('state:', JSON.stringify(state, null, 2));
-  assert(state.menuItems[0] === '复制 GIF 地址' && state.menuItems[1] === '保存 GIF 图片',
-    '引用推文 GIF 菜单应为原生项 + 注入项，实际: ' + state.menuItems.join(' | '));
+  assert(state.menuItems[0] === '复制 GIF 地址' && state.menuItems[1] === '保存 GIF 图片' && state.menuItems[2] === '保存视频',
+    '引用推文 GIF 菜单应为原生项 + 保存 GIF 图片 + 保存视频，实际: ' + state.menuItems.join(' | '));
   assert(state.lastCtx && state.lastCtx.id === QUOTED_ID && state.lastCtx.author === QUOTED_AUTHOR,
     `引用推文 GIF 应解析为被引用推文 ${QUOTED_AUTHOR}/${QUOTED_ID}，实际: ${JSON.stringify(state.lastCtx)}`);
   assert(state.lastCtx.candidates && state.lastCtx.candidates[0].id === QUOTED_ID,

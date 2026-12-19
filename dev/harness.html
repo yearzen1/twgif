@@ -54,6 +54,13 @@
     <div role="group"><button type="button">reply</button></div>
   </article>
 
+  <!-- 普通视频推文：右键菜单没有“复制 GIF 地址”，用于验证“保存视频”的兜底注入 -->
+  <article id="tweet-plain-video">
+    <a href="/plainuser/status/4444444444444444444"><time>now</time></a>
+    <video id="video-plain" muted playsinline></video>
+    <div role="group"><button type="button">reply</button></div>
+  </article>
+
   <article id="tweet-text">
     <a href="/someone/status/1111111111111111111"><time>now</time></a>
     <div role="group"><button type="button">reply</button></div>
@@ -71,6 +78,20 @@
             </svg>
           </span>
           <div class="lbl">复制 GIF 地址</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 普通视频右键菜单：没有“复制 GIF 地址”，原生项也无图标 -->
+  <div id="x-menu-video" class="x-menu" role="menu" style="display:none">
+    <div class="x-menu-inner">
+      <div>
+        <div class="x-menuitem" role="menuitem" data-native-video="1">
+          <div class="lbl">复制视频地址</div>
+        </div>
+        <div class="x-menuitem" role="menuitem">
+          <div class="lbl">复制当前时间的链接</div>
         </div>
       </div>
     </div>
@@ -187,33 +208,44 @@
         });
     };
 
-    // ---- 模拟 X 的右键 GIF 菜单 ----
+    // ---- 模拟 X 的右键菜单：GIF 菜单 + 普通视频菜单 ----
     const menu = document.getElementById('x-menu');
+    const menuVideo = document.getElementById('x-menu-video');
 
     // 模拟 Base UI：hover 原生项时加 data-highlighted（注入项的 userscript 自己会加）
     const nativeItem = menu.querySelector('[data-native]');
     nativeItem.addEventListener('mouseenter', () => nativeItem.setAttribute('data-highlighted', ''));
     nativeItem.addEventListener('mouseleave', () => nativeItem.removeAttribute('data-highlighted'));
+    const nativeVideoItem = menuVideo.querySelector('[data-native-video]');
+    nativeVideoItem.addEventListener('mouseenter', () => nativeVideoItem.setAttribute('data-highlighted', ''));
+    nativeVideoItem.addEventListener('mouseleave', () => nativeVideoItem.removeAttribute('data-highlighted'));
 
     function closeMenu() {
       menu.style.display = 'none';
+      menuVideo.style.display = 'none';
     }
 
-    function openMenu(x, y) {
-      menu.style.left = Math.min(x + 12, window.innerWidth - 240) + 'px';
-      menu.style.top = Math.min(y + 12, window.innerHeight - 120) + 'px';
-      menu.style.display = 'block';
+    function openMenu(x, y, which) {
+      closeMenu();
+      const m = which === 'video' ? menuVideo : menu;
+      const baseLeft = which === 'video' ? window.innerWidth - 260 : 0;
+      m.style.left = (which === 'video' ? baseLeft : Math.min(x + 12, window.innerWidth - 240)) + 'px';
+      m.style.top = Math.min(y + 12, window.innerHeight - 150) + 'px';
+      m.style.display = 'block';
     }
 
-    // 每次打开都重置为只有原生“复制 GIF 地址”一项（模拟 React 重挂载）
+    // 每次打开都重置为只有原生项（模拟 React 重挂载）
     window.__resetMenu = function () {
-      menu.querySelectorAll('[data-twgif-menu]').forEach(n => n.remove());
+      document.querySelectorAll('[data-twgif-menu]').forEach(n => n.remove());
     };
 
     document.addEventListener('contextmenu', e => {
       if (e.target.closest('#tweet-video, #tweet-quote')) {
         window.__resetMenu();
-        openMenu(e.clientX, e.clientY);
+        openMenu(e.clientX, e.clientY, 'gif');
+      } else if (e.target.closest('#tweet-plain-video')) {
+        window.__resetMenu();
+        openMenu(e.clientX, e.clientY, 'video');
       } else {
         closeMenu();
       }
@@ -224,10 +256,10 @@
     }, true);
 
     document.addEventListener('mousedown', e => {
-      if (!e.target.closest('#x-menu')) closeMenu();
+      if (!e.target.closest('#x-menu, #x-menu-video')) closeMenu();
     }, true);
 
-    window.__menuOpen = () => menu.style.display !== 'none';
+    window.__menuOpen = () => menu.style.display !== 'none' || menuVideo.style.display !== 'none';
   </script>
 
   <script src="../twgif.user.js"></script>

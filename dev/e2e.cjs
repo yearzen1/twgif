@@ -96,6 +96,7 @@ const readMenu = () => {
     return {
       text: (it.textContent || '').trim(),
       injected: it.getAttribute('data-twgif-menu') === '1',
+      menu: it.getAttribute('data-twgif-menu') || '',
       height: cs.height,
       padding: cs.padding,
       radius: cs.borderRadius,
@@ -202,15 +203,19 @@ const readClipboard = page => page.evaluate(() => {
   const menu1 = await page.evaluate(readMenu);
   console.log('menu after right-click:', JSON.stringify(menu1, null, 2));
   assert(menu1 && menu1.visible, '右键视频应弹出菜单');
-  assert(menu1.items.length === 2, '菜单应有 2 项（原生 + 注入）');
+  assert(menu1.items.length === 3, 'GIF 菜单应有 3 项（原生 + 保存 GIF + 保存视频），实际: ' + menu1.items.length);
   assert(menu1.items[0].text === '复制 GIF 地址', '第一项应为原生“复制 GIF 地址”');
   assert(menu1.items[1].text === '保存 GIF 图片', '第二项应为“保存 GIF 图片”');
-  assert(menu1.items[1].injected, '第二项应带 data-twgif-menu=1');
+  assert(menu1.items[1].injected && menu1.items[1].menu === '1', '第二项应带 data-twgif-menu=1');
   assert(menu1.items[1].iconViewBox === '0 0 24 24', '注入项应带下载图标');
+  assert(menu1.items[2].text === '保存视频' && menu1.items[2].menu === 'video',
+    '第三项应为“保存视频”且带 data-twgif-menu=video');
+  assert(menu1.items[2].iconViewBox === '0 0 24 24', '保存视频项应带下载图标（原生项有图标时）');
 
-  const a = menu1.items[0], b = menu1.items[1];
+  const a = menu1.items[0], b = menu1.items[1], c = menu1.items[2];
   for (const k of ['height', 'padding', 'radius', 'fontSize', 'fontWeight', 'color', 'gap', 'iconW', 'iconH']) {
     assert(a[k] === b[k], `注入项 ${k}(${b[k]}) 应与原生项(${a[k]})一致`);
+    assert(a[k] === c[k], `保存视频项 ${k}(${c[k]}) 应与原生项(${a[k]})一致`);
   }
 
   // 3) hover 高亮（data-highlighted）：分别 hover 原生项和注入项，背景应一致
@@ -218,8 +223,11 @@ const readClipboard = page => page.evaluate(() => {
   const nativeBg = await page.evaluate(() => getComputedStyle(document.querySelector('[data-native="1"]')).backgroundColor);
   await page.hover('#x-menu [data-twgif-menu="1"]');
   const hoverBg = await page.evaluate(() => getComputedStyle(document.querySelector('[data-twgif-menu="1"]')).backgroundColor);
-  console.log('hover bg: native=' + nativeBg + ' injected=' + hoverBg);
-  assert(hoverBg === nativeBg && hoverBg !== 'rgba(0, 0, 0, 0)', 'hover 高亮背景应与原生项一致');
+  await page.hover('#x-menu [data-twgif-menu="video"]');
+  const hoverBgVideo = await page.evaluate(() => getComputedStyle(document.querySelector('[data-twgif-menu="video"]')).backgroundColor);
+  console.log('hover bg: native=' + nativeBg + ' gif=' + hoverBg + ' video=' + hoverBgVideo);
+  assert(hoverBg === nativeBg && hoverBg !== 'rgba(0, 0, 0, 0)', 'GIF 项 hover 高亮背景应与原生项一致');
+  assert(hoverBgVideo === nativeBg, '保存视频项 hover 高亮背景应与原生项一致');
   await page.mouse.move(5, 5);
 
   // 4) 关闭后重新右键，不能重复注入
@@ -229,7 +237,7 @@ const readClipboard = page => page.evaluate(() => {
   await page.mouse.click(vx, vy, { button: 'right' });
   await page.waitForTimeout(500);
   const menu2 = await page.evaluate(readMenu);
-  assert(menu2 && menu2.items.length === 2, '重新右键后仍应只有 2 项，不能重复注入');
+  assert(menu2 && menu2.items.length === 3, '重新右键后仍应只有 3 项，不能重复注入');
   console.log('re-open menu items:', menu2.items.map(i => i.text).join(' | '));
 
   // 4b) 引用推文：引用卡片没有自己的 role=group，但离 video 最近的状态链接属于被引用推文
@@ -249,8 +257,9 @@ const readClipboard = page => page.evaluate(() => {
   await page.mouse.click(qbox.x + qbox.width / 2, qbox.y + qbox.height / 2, { button: 'right' });
   await page.waitForTimeout(500);
   const quoteMenu = await page.evaluate(readMenu);
-  assert(quoteMenu && quoteMenu.visible && quoteMenu.items.length === 2 &&
-    quoteMenu.items[1].text === '保存 GIF 图片', '引用推文 GIF 也应注入保存菜单');
+  assert(quoteMenu && quoteMenu.visible && quoteMenu.items.length === 3 &&
+    quoteMenu.items[1].text === '保存 GIF 图片' && quoteMenu.items[2].text === '保存视频',
+    '引用推文 GIF 也应注入保存 GIF 与保存视频菜单');
   const quoteCtx = await page.evaluate(() => ({
     id: window.__twgif.lastCtx.id,
     author: window.__twgif.lastCtx.author,
@@ -265,7 +274,7 @@ const readClipboard = page => page.evaluate(() => {
   await page.waitForTimeout(250);
   await page.mouse.click(vx, vy, { button: 'right' });
   await page.waitForTimeout(500);
-  assert((await page.evaluate(readMenu)).items.length === 2, '回到主推文 GIF 菜单应仍可注入');
+  assert((await page.evaluate(readMenu)).items.length === 3, '回到主推文 GIF 菜单应仍可注入');
 
   // 5) 直接测 toast 进度条 UI（浅色主题）
   const near = async (name, sel = '#twgif-toast') => {
@@ -329,7 +338,7 @@ const readClipboard = page => page.evaluate(() => {
   await page.evaluate(() => document.body.classList.add('dark'));
   await page.mouse.click(vx, vy, { button: 'right' });
   await page.waitForTimeout(500);
-  assert((await page.evaluate(readMenu)).items.length === 2, '深色主题下菜单仍应注入');
+  assert((await page.evaluate(readMenu)).items.length === 3, '深色主题下菜单仍应注入');
   await page.evaluate(() => window.__twgif.toast('正在下载视频…', 0, 65));
   await page.waitForTimeout(320);
   const tDark = await readToast(page);
@@ -344,7 +353,7 @@ const readClipboard = page => page.evaluate(() => {
   await page.evaluate(() => document.body.classList.remove('dark'));
   await page.mouse.click(vx, vy, { button: 'right' });
   await page.waitForTimeout(500);
-  assert((await page.evaluate(readMenu)).items.length === 2, '浅色主题重新右键仍应注入');
+  assert((await page.evaluate(readMenu)).items.length === 3, '浅色主题重新右键仍应注入');
 
   // 5c) 点击注入项跑完整任务：菜单收起、各阶段进度条出现、下载 GIF
   await page.evaluate(() => {
@@ -587,7 +596,7 @@ const readClipboard = page => page.evaluate(() => {
   await page.mouse.click(qbox2.x + qbox2.width / 2, qbox2.y + qbox2.height / 2, { button: 'right' });
   await page.waitForTimeout(500);
   const quoteMenu2 = await page.evaluate(readMenu);
-  assert(quoteMenu2 && quoteMenu2.visible && quoteMenu2.items.length === 2, '引用推文 GIF 右键菜单应注入成功');
+  assert(quoteMenu2 && quoteMenu2.visible && quoteMenu2.items.length === 3, '引用推文 GIF 右键菜单应注入成功');
   const quoteDlPromise = page.waitForEvent('download', { timeout: 180000 });
   await page.click('#x-menu [data-twgif-menu="1"]');
   const quoteDl = await quoteDlPromise;
