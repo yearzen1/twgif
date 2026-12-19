@@ -32,6 +32,7 @@
 - 点击 `保存视频` 后走同一套解析/下载进度（`正在解析…` → `正在下载视频… 42%`），**下载完成直接保存 `<作者>_<推文ID>.mp4`**，不转码、不写剪贴板，也不受 GIF 的保存/复制开关影响；完成 toast 为 `已保存 <文件名>.mp4`，任务卡带 `data-job-type="video"`、`data-state="done"`，失败为 `保存失败：<原因>`。
 - **预取与缓存（v0.9.2）**：右键视频时若拿不到 DOM 直链（普通视频推文），后台立即预解析 `tweet-result`（小 JSON）；鼠标移到 `保存 GIF 图片` / `保存视频` 上时提前下载 mp4，点击后直接接管同一个进行中的请求，不重复发起接口/下载请求。同一 URL 的下载结果保留 60 秒（最多 3 条、总计约 32MB），同推文再次保存或 GIF/视频切换可直接复用；未点击就关闭菜单（Esc、点空白、选原生项、滚动）会中止未接管的悬停预下载，不弹提示也不缓存。
 - **403 处理**：下载地址返回 403 时先带 `Referer: https://x.com/` 重试一次；仍失败则在 x.com 页面上下文 `fetch`（`video.twimg.com` 允许跨域，且可能命中页面已缓存视频）；再失败则按变体/重新解析回退。预取阶段失败静默丢弃、不缓存，点击保存时会重新尝试。下载进度一旦超过 `maxMB` 会立即 abort 并提示 `视频超过 XMB 限制`，不再等完整文件下完。
+- **`tweet-result` 签名（v0.9.3）**：2026-12-19 起 X 要求 `cdn.syndication.twimg.com/tweet-result` 附带由推文 ID 派生的动态签名参数和 `Origin: https://platform.twitter.com`，否则一律返回 `403 {"error":"Forbidden."}`。脚本现在按 react-tweet PR #229 的 `getSignature(id)` 生成参数并附带该请求头，修复普通视频「保存视频」的 `推文接口返回 403`。
 - 默认只进剪贴板、**不保存文件**：完成后显示 `已复制 <作者>_<推文ID>.gif`，任务卡带 `data-saved="skipped"`。
 - 支持最多 **2 个任务同时生成**，第 3 个起进入队列并显示 `排队中 · 前面还有 N 个任务`（队列上限 10）；每个任务一张独立卡片，在底部自下而上堆叠，完成后淡出移除。
 - 脚本菜单 → `切换保存 GIF 文件`（默认关闭）：开启后额外保存到浏览器默认下载目录，命名 `<作者>_<推文ID>.gif`；多个任务完成时下载会间隔 400ms 依次触发。
@@ -142,6 +143,10 @@ GIF 生成完成后，脚本用 `navigator.clipboard.write()` 一次写入两种
 - 动画 GIF 推文直接在 DOM 拿到 `tweet_video/*.mp4` 直链，**跳过 `tweet-result` 接口**（省约 0.9–1.3s），`GM_xmlhttpRequest` 只发一次视频请求；测试代理下真实页面点击 → 下载事件约 **2.1s**（含 52KB 视频下载）。
 - 直链 404/失效时自动回退 API 解析并重试下载，结果不变。
 
+解析接口修复（v0.9.3）：
+- 2026-12-19 X 修改 `cdn.syndication.twimg.com/tweet-result`：现在必须带 ID 派生签名参数（`getSignature`）和 `Origin: https://platform.twitter.com`，旧的无签名请求全部 403；实测补上后返回 200（样本 JSON 2053 字节）。
+- Tampermonkey 需保持默认设置 `Allow HTTP headers to be modified by scripts: Yes`，否则 `Origin` 请求头可能被拦截而继续 403。
+
 下载阶段优化（v0.9.2）：
 - **右键预解析 + 悬停预下载**：无直链推文在右键时即发出 `tweet-result` 请求，悬停保存项即开始下载 mp4；点击时接管同一个请求，解析与下载等待被菜单交互时间隐藏。关闭菜单未点击会中止未接管请求。
 - **请求去重缓存**：解析结果缓存 5 分钟（最多 20 条，失败不缓存）；下载结果缓存 60 秒（最多 3 条、约 32MB），同 URL 并发任务共用一次下载，GIF 与视频复用同一缓冲；重复保存同一推文不再产生网络请求。
@@ -174,6 +179,7 @@ GIF 生成完成后，脚本用 `navigator.clipboard.write()` 一次写入两种
 - 预取会产生提前请求：右键无直链视频会先发一次 `tweet-result` JSON 请求；悬停保存菜单项会开始下载 mp4。未点击关闭菜单会尝试 `abort()`；若当前脚本管理器的 `GM_xmlhttpRequest` 不返回可中止句柄，则忽略结果并释放引用。
 - 下载缓存上限：最多 3 条、约 32MB、TTL 60 秒；大视频预取完成后在过期/淘汰前会占用对应内存。解析缓存 TTL 5 分钟（最多 20 条）。
 - 页面上下文 `fetch` 回退仅在 x.com / twitter.com 域名启用（依赖 `video.twimg.com` 的 `access-control-allow-origin: *`）；若被 X 的 CSP 或网络环境拦截，会继续回退到变体/接口重新解析，全部失败时保持原错误提示。
+- `tweet-result` 依赖动态签名和 `Origin: https://platform.twitter.com`；若 Tampermonkey 关闭了「Allow HTTP headers to be modified by scripts」或 X 再次修改签名规则，普通视频的 `保存视频` 仍可能提示 `推文接口返回 403`。
 
 ## 本地验证
 
@@ -231,7 +237,7 @@ node dev/ui-test.cjs
 
 # 3e. 预取 / 缓存 / 403 回退 / 超限早停（本地 mock，离线）
 node dev/prefetch-test.cjs
-#    → 右键即预解析 tweet-result，点击复用缓存不重复请求
+#    → 右键即预解析 tweet-result（带 getSignature 参数 + Origin 头，含固定值断言），点击复用缓存不重复请求
 #    → 悬停保存项立即预下载，点击接管同一请求（只下载一次）
 #    → 未点击关闭菜单（Escape）中止预下载、不建任务、不弹提示、不留缓存
 #    → 403 无 Referer 重试 → 页面 fetch 回退成功；预取失败不缓存，点击重新下载成功
