@@ -154,8 +154,10 @@ GIF 生成完成后，脚本用 `navigator.clipboard.write()` 一次写入两种
 - **右键预解析 + 悬停预下载**：无直链推文在右键时即发出 `tweet-result` 请求，悬停保存项即开始下载 mp4；点击时接管同一个请求，解析与下载等待被菜单交互时间隐藏。关闭菜单未点击会中止未接管请求。
 - **请求去重缓存**：解析结果缓存 5 分钟（最多 20 条，失败不缓存）；下载结果缓存 60 秒（最多 3 条、约 32MB），同 URL 并发任务共用一次下载，GIF 与视频复用同一缓冲；重复保存同一推文不再产生网络请求。
 - **超限早停**：`onprogress` 发现总长/已下载量超过 `maxMB` 立即 `abort()`，提示文案保持 `视频超过 XMB 限制`。
-- **403 回退链**：`GM_xmlhttpRequest` 403 → 350ms 后带 `Referer: https://x.com/` 重试一次 → 页面上下文流式 `fetch`（带进度、支持中止）→ 失败则换低码率变体 / 重新解析一次；预取失败不缓存、不提示，点击时重新走完整回退。
+- **页面 fetch 优先（v0.9.6）**：在 x.com / twitter.com 页面（或测试显式提供 `__twgifPageFetch`）下载 `video.twimg.com` 时，优先走页面上下文流式 `fetch`（`unsafeWindow.fetch`，脚本声明 `@grant unsafeWindow`）：走浏览器网络栈/连接复用，可能命中页面已播放视频的浏览器缓存；支持进度回调、`AbortController` 中止和 `maxMB` 超限早停。失败（CORS/CSP/网络/4xx/5xx）自动回退 `GM_xmlhttpRequest`。
+- **403 回退链**：页面 fetch 失败 → `GM_xmlhttpRequest` → 若 403/429/5xx 则 350ms 后带 `Referer: https://x.com/` 重试一次 → 失败则换低码率变体 / 重新解析一次；预取失败不缓存、不提示，点击时重新走完整回退。
 - **为什么没启用 Range 并发分片**：用 `node dev/download-bench.cjs --range` 对 26KB–11.2MB 的 8 个真实 `video.twimg.com` 样本实测，测试代理下 4 路 Range 并发并未优于单连接（代理抖动、连接建立耗时、部分分片超时），反而可能更慢，因此不默认启用；单连接下载仍是主路径。
+- **`transfer-bench.cjs` 快速实测结论（v0.9.6）**：`x.com` origin 下页面 fetch 可正常返回 200（localhost origin 会被 `video.twimg.com` 403，因此 Benchmark 用 route 伪造 `https://x.com` 页面）；在 1 轮 / 10s 超时的快速测试中，页面 fetch 对 51KB/140KB/375KB 样本成功（约 1.7s/5.0s/7.6s），但测试代理抖动大、Range4 分片多次超时、headless 下浏览器缓存预热也未稳定命中，无法得出页面 fetch 冷请求稳定快于单连接的结论。保留页面 fetch 优先是因为在真实 x.com 页面里可命中已播放视频的浏览器缓存（ego 实测同一视频 Range 请求 3ms），且失败会无感回退 GM，不增加失败风险。
 - 本身已是 240×240 的源图仍按默认宽度 480 放大输出（保持既有默认行为，输出文件与旧版一致）。
 
 并发（最多 2 个任务）：
@@ -247,7 +249,7 @@ node dev/prefetch-test.cjs
 #    → 默认视频画质：非法值回退 ask；best/480p 直接下载对应变体且不弹窗；选档优先级断言
 #    → 悬停保存项立即预下载，点击接管同一请求（只下载一次）
 #    → 未点击关闭菜单（Escape）中止预下载、不建任务、不弹提示、不留缓存
-#    → 403 无 Referer 重试 → 页面 fetch 回退成功；预取失败不缓存，点击重新下载成功
+#    → 页面 fetch 优先成功（不发 GM 下载）；页面 fetch 403 → GM → 带 Referer 重试成功；预取失败不缓存，点击重新下载成功
 #    → 下载缓存复用（第二次 0 请求）、并发同 URL 只下载一次、LRU 上限 3 条
 #    → 进度超过 maxMB 立即 abort；解析失败不缓存并在点击时重试
 #    → unified_card 视频卡片（mediaDetails 为空、变体在 card.binding_values.unified_card）解析与画质面板
@@ -258,8 +260,13 @@ node dev/bench.cjs
 #    → 当前中位约 350ms（旧版约 700ms）
 
 # 4b. 真实视频下载耗时基准（8 个样本：GIF 26KB–140KB、视频 375KB–11.2MB）
-node dev/download-bench.cjs           # 单连接基线
+node dev/download-bench.cjs           # curl 单连接基线
 node dev/download-bench.cjs --range   # 额外对比 4 路 Range 并发
+
+# 4c. 浏览器下载链路 Benchmark（x.com origin 页面 fetch）：冷缓存 / 热缓存 / Range4 vs curl
+NODE_PATH=<含 playwright-core 的 node_modules> node dev/transfer-bench.cjs
+#    → 页面 fetch 走 x.com origin（localhost origin 会被 video.twimg.com 403）
+#    → 输出各策略中位耗时、吞吐 MB/s 与成功次数；可设 TWGIF_BENCH_ROUNDS / TWGIF_BENCH_TIMEOUT
 
 # 5. 真实 x.com 页面注入（分享链接）
 node dev/e2e-x.cjs "https://x.com/tctm52/status/2133203457381384649"
