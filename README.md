@@ -69,8 +69,17 @@ GIF 生成完成后，脚本用 `navigator.clipboard.write()` 一次写入两种
 - **GIF 菜单**：锚点文字匹配 `复制 GIF 地址` / `Copy GIF address`（兼容地址/链接写法）；插入顺序为 原生 → `保存 GIF 图片` → `保存视频`。
 - **普通视频菜单**：锚点文字匹配 `复制视频地址` / `Copy video address`；只插入 `保存视频`（紧跟锚点之后，位于 `复制当前时间的链接`、`发布视频` 之前）。
 - **兜底**：如果右键视频弹出的可见菜单里没有上述文案（X 改版/其他语言），克隆第一个原生 `menuitem` 并在其后注入 `保存视频`。
-- 完整继承 X 的 Tailwind 类和 CSS 变量（2026-12 实测真实 X：高度 `44px`、字号 `15px`、padding/圆角/hover 高亮/`transition` 均与原生一致）。真实 X 的原生菜单项**没有图标**，此时注入项也保持纯文字、不额外加图标；若原生项本身带 `<svg>`（如 `dev/harness.html` 模拟页），则把图标替换为同规格 `viewBox="0 0 24 24"` 的下载箭头 SVG。
-- 删除克隆来的 `id`，GIF 项加 `data-twgif-menu="1"`，视频项加 `data-twgif-menu="video"`；hover 时手动补 `data-highlighted`，让原生 hover 样式生效。
+- **同时适配新旧两代 X 菜单 UI**（`保存 GIF 图片` 与 `保存视频` 共用同一套克隆逻辑）：
+
+  | | 旧版紧凑菜单 | 新版菜单（2026-12 真实 x.com） |
+  |---|---|---|
+  | 尺寸 | 高约 `30px`、字号 `13px`、圆角 `21.6px` | 高 `44px`、字号 `15px` |
+  | 结构 | 每项独立 wrapper，`span.ic` + `div.lbl` | 兄弟节点平铺，`div > div[dir=ltr] > span` |
+  | 图标 | 原生项带 `<svg>` → 原位替换为同规格 `viewBox="0 0 24 24"` 下载箭头 | 原生项无图标 → 注入项保持纯文字，不额外加图标 |
+  | hover | 手动补 `data-highlighted`，命中原生 `[data-highlighted]` 高亮 CSS | 原生 hover 由 React 切换 class 加背景（不设 `data-highlighted`）；脚本在克隆完成后对原生锚点做一次合成 `mouseover` 探测，等背景过渡稳定后记录**实际计算出的 hover 背景色**，内联到两个注入项上；每次右键重新探测，明暗主题都跟随 |
+
+- 文字替换取最深层匹配节点（兼容 `div.lbl` 与 `div > span`）；插入统一用 `insertAdjacentElement('afterend', ...)`，不依赖 wrapper 结构。
+- 删除克隆来的 `id`，GIF 项加 `data-twgif-menu="1"`，视频项加 `data-twgif-menu="video"`；两个注入项在 hover 时仍保留 `data-highlighted` 标记。
 - 底部进度 toast 的颜色取自当前 X 菜单的计算样式（浅色主题白底黑字、深色主题跟随菜单深色底）。
 
 ## 进度条 toast
@@ -189,6 +198,13 @@ node dev/video-test.cjs
 #    → 普通视频保存：tweet-result 选最高码率 mp4 → 下载 作者_ID.mp4，字节与源 mp4 一致，不转码、不写剪贴板、不受保存开关影响
 #    → GIF 推文菜单 3 项；保存视频走 DOM 直链，只请求一次视频 URL，下载 .mp4
 #    → 仅 HLS 变体 / 超过 maxMB → 保存失败提示且不产生下载
+
+# 3d. 旧版紧凑菜单 / 新版菜单双 UI 适配测试
+node dev/ui-test.cjs
+#    → 旧版（30px/13px/带图标/data-highlighted）与新版（44px/15px/无图标/React 切换 class hover）
+#      × GIF 菜单 / 普通视频菜单 × 保存 GIF 图片 / 保存视频
+#    → 顺序、样式、图标规则（旧版替换下载箭头、新版不加 SVG）、hover 背景（含新版深色主题）与原生一致
+#    → 点击两个注入项分别正确入队 GIF 任务（写剪贴板）与视频任务（下载 mp4、不写剪贴板）
 
 # 4. 转码耗时基准（同一视频预热后跑 3 次，校验 SHA-256 与 v0.3.0 一致）
 node dev/bench.cjs
