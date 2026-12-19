@@ -10,10 +10,7 @@ const { chromium } = require('playwright-core');
 
 const root = path.resolve(__dirname, '..');
 const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8' };
-const SAMPLE_MP4 = Buffer.from(
-  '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',
-  'base64'
-);
+const SAMPLE_MP4 = require('./sample-mp4.cjs');
 
 function assert(cond, msg) {
   if (!cond) throw new Error('断言失败: ' + msg);
@@ -71,6 +68,7 @@ const readVisibleMenu = () => {
         text: (it.textContent || '').trim(),
         menu: it.getAttribute('data-twgif-menu') || '',
         hasSvg: !!it.querySelector('svg'),
+        iconViewBox: it.querySelector('svg') ? it.querySelector('svg').getAttribute('viewBox') : null,
         cls: it.getAttribute('class') || '',
         height: cs.height,
         padding: cs.padding,
@@ -135,7 +133,8 @@ const waitCard = async (page, fragment) => {
   assert(vmenu.items[1].text === '保存视频' && vmenu.items[1].menu === 'video', '第二项应为注入的“保存视频”（data-twgif-menu=video）');
   assert(vmenu.items[2].text === '复制当前时间的链接', '第三项应为原生的“复制当前时间的链接”');
   assert(!vmenu.items.some(i => i.text === '保存 GIF 图片'), '普通视频菜单不应出现“保存 GIF 图片”');
-  assert(vmenu.items[1].hasSvg === false, '原生项无图标时，保存视频项不应额外插入 SVG');
+  assert(vmenu.items[1].hasSvg === true && vmenu.items[1].iconViewBox === '0 0 24 24',
+    '旧版紧凑菜单原生项带图标时，保存视频项应替换为 24x24 下载箭头');
   assert(vmenu.items[1].cls === vmenu.items[0].cls, '保存视频项应克隆原生项 class');
   for (const k of ['height', 'padding', 'fontSize', 'fontWeight', 'color']) {
     assert(vmenu.items[0][k] === vmenu.items[1][k], `保存视频项 ${k} 应与原生项一致，实际 ${vmenu.items[1][k]} vs ${vmenu.items[0][k]}`);

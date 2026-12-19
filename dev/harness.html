@@ -27,10 +27,20 @@
     .x-menuitem .ic svg { width: 18px; height: 18px; }
     .x-menuitem .lbl { flex: 1; min-width: 0; }
 
+    /* 新版 X 菜单（2026-12 实测）：高 44px、字 15px、无图标；hover 靠切换类名加背景，不由 data-highlighted 驱动 */
+    .x-menu.new .x-menuitem {
+      height: 44px; padding: 0 16px; border-radius: 0; font-size: 15px; font-weight: 400;
+      line-height: 20px; gap: 12px; transition: background-color .1s ease;
+    }
+    .x-menu.new .x-menuitem[data-highlighted] { background: transparent; }
+    .x-menu.new .x-menuitem.new-hover { background: rgba(0, 0, 0, 0.03); }
+
     /* 深色主题变体：验证 toast 跟随菜单换色 */
     body.dark .x-menu { background: #000; color: #e7e9ea; border-color: rgba(255, 255, 255, 0.2); }
     body.dark .x-menu .x-menuitem { color: #e7e9ea; }
     body.dark .x-menu .x-menuitem[data-highlighted] { background: rgba(255, 255, 255, 0.12); }
+    body.dark .x-menu.new .x-menuitem[data-highlighted] { background: transparent; }
+    body.dark .x-menu.new .x-menuitem.new-hover { background: rgba(255, 255, 255, 0.03); }
 
     #log { white-space: pre-wrap; color: #333; }
   </style>
@@ -83,15 +93,48 @@
     </div>
   </div>
 
-  <!-- 普通视频右键菜单：没有“复制 GIF 地址”，原生项也无图标 -->
+  <!-- 旧版紧凑普通视频右键菜单：原生项带图标 -->
   <div id="x-menu-video" class="x-menu" role="menu" style="display:none">
     <div class="x-menu-inner">
       <div>
         <div class="x-menuitem" role="menuitem" data-native-video="1">
+          <span class="ic">
+            <svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor" data-icon="icon-link" aria-hidden="true">
+              <path d="M14 3h7v7h-2V6.414l-9.293 9.293-1.414-1.414L17.586 5H14V3Z"></path>
+              <path d="M5 5h5V3H3v18h18v-7h-2v5H5V5Z"></path>
+            </svg>
+          </span>
           <div class="lbl">复制视频地址</div>
         </div>
         <div class="x-menuitem" role="menuitem">
           <div class="lbl">复制当前时间的链接</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 新版 X 菜单夹具：无图标，文字在 div > div[dir=ltr] > span 里 -->
+  <div id="x-menu-new" class="x-menu new" role="menu" style="display:none">
+    <div class="x-menu-inner">
+      <div>
+        <div class="x-menuitem" role="menuitem" data-native-new="1">
+          <div><div dir="ltr"><span>复制 GIF 地址</span></div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="x-menu-new-video" class="x-menu new" role="menu" style="display:none">
+    <div class="x-menu-inner">
+      <div>
+        <div class="x-menuitem" role="menuitem" data-native-new-video="1">
+          <div><div dir="ltr"><span>复制视频地址</span></div></div>
+        </div>
+        <div class="x-menuitem" role="menuitem">
+          <div><div dir="ltr"><span>复制当前时间的链接</span></div></div>
+        </div>
+        <div class="x-menuitem" role="menuitem">
+          <div><div dir="ltr"><span>发布视频</span></div></div>
         </div>
       </div>
     </div>
@@ -208,11 +251,15 @@
         });
     };
 
-    // ---- 模拟 X 的右键菜单：GIF 菜单 + 普通视频菜单 ----
+    // ---- 模拟 X 的右键菜单：旧版紧凑菜单 + 新版菜单，各有 GIF / 普通视频两种 ----
     const menu = document.getElementById('x-menu');
     const menuVideo = document.getElementById('x-menu-video');
+    const menuNew = document.getElementById('x-menu-new');
+    const menuNewVideo = document.getElementById('x-menu-new-video');
+    const allMenus = [menu, menuVideo, menuNew, menuNewVideo];
+    window.__uiVersion = 'old'; // 'old' | 'new'，测试按需切换
 
-    // 模拟 Base UI：hover 原生项时加 data-highlighted（注入项的 userscript 自己会加）
+    // 旧版 Base UI：hover 原生项时加 data-highlighted（注入项的 userscript 自己会加）
     const nativeItem = menu.querySelector('[data-native]');
     nativeItem.addEventListener('mouseenter', () => nativeItem.setAttribute('data-highlighted', ''));
     nativeItem.addEventListener('mouseleave', () => nativeItem.removeAttribute('data-highlighted'));
@@ -220,16 +267,35 @@
     nativeVideoItem.addEventListener('mouseenter', () => nativeVideoItem.setAttribute('data-highlighted', ''));
     nativeVideoItem.addEventListener('mouseleave', () => nativeVideoItem.removeAttribute('data-highlighted'));
 
+    // 新版：真实 X 的 hover 会切换 class（不设置 data-highlighted），只对原生项生效，注入项必须自己复现 hover 样式
+    function bindNewHover(m) {
+      m.addEventListener('mouseover', e => {
+        const it = e.target.closest && e.target.closest('.x-menuitem');
+        if (it && m.contains(it) && !it.hasAttribute('data-twgif-menu') && !(e.relatedTarget && it.contains(e.relatedTarget))) {
+          it.classList.add('new-hover');
+        }
+      });
+      m.addEventListener('mouseout', e => {
+        const it = e.target.closest && e.target.closest('.x-menuitem');
+        if (it && m.contains(it) && !it.hasAttribute('data-twgif-menu') && !(e.relatedTarget && it.contains(e.relatedTarget))) {
+          it.classList.remove('new-hover');
+        }
+      });
+    }
+    bindNewHover(menuNew);
+    bindNewHover(menuNewVideo);
+
     function closeMenu() {
-      menu.style.display = 'none';
-      menuVideo.style.display = 'none';
+      allMenus.forEach(m => { m.style.display = 'none'; });
     }
 
     function openMenu(x, y, which) {
       closeMenu();
-      const m = which === 'video' ? menuVideo : menu;
-      const baseLeft = which === 'video' ? window.innerWidth - 260 : 0;
-      m.style.left = (which === 'video' ? baseLeft : Math.min(x + 12, window.innerWidth - 240)) + 'px';
+      const isNew = window.__uiVersion === 'new';
+      const m = which === 'video'
+        ? (isNew ? menuNewVideo : menuVideo)
+        : (isNew ? menuNew : menu);
+      m.style.left = (which === 'video' ? window.innerWidth - 260 : Math.min(x + 12, window.innerWidth - 240)) + 'px';
       m.style.top = Math.min(y + 12, window.innerHeight - 150) + 'px';
       m.style.display = 'block';
     }
@@ -256,10 +322,10 @@
     }, true);
 
     document.addEventListener('mousedown', e => {
-      if (!e.target.closest('#x-menu, #x-menu-video')) closeMenu();
+      if (!e.target.closest('#x-menu, #x-menu-video, #x-menu-new, #x-menu-new-video')) closeMenu();
     }, true);
 
-    window.__menuOpen = () => menu.style.display !== 'none' || menuVideo.style.display !== 'none';
+    window.__menuOpen = () => allMenus.some(m => m.style.display !== 'none');
   </script>
 
   <script src="../twgif.user.js"></script>
