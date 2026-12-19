@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X 推文转 GIF
 // @namespace    https://github.com/yearzen1/twgif
-// @version      0.9.5
+// @version      0.9.6
 // @description  在 X 的 GIF/视频右键菜单里添加“保存 GIF 图片”和“保存视频”：GIF 转码后写入剪贴板（可选保存文件），视频直接保存 mp4
 // @author       yearzen1
 // @license      MIT
@@ -12,6 +12,7 @@
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
 // @grant        GM_setClipboard
+// @grant        unsafeWindow
 // @connect      cdn.syndication.twimg.com
 // @connect      video.twimg.com
 // @run-at       document-idle
@@ -634,6 +635,7 @@
 
   function canUsePageFetch() {
     try {
+      if (window.__twgifDisablePageFetch) return false;
       if (typeof window.__twgifPageFetch === 'function') return true;
       if (typeof location === 'undefined') return false;
       return /(^|\.)(x|twitter)\.com$/i.test(location.hostname || '');
@@ -768,12 +770,28 @@
       try {
         let buf = null;
         let firstErr = null;
-        try {
-          buf = await gmDownloadAttempt(entry.url, null, onProgress, setAbort, entry);
-        } catch (err) {
-          if (entry.aborted) throw new Error('已取消');
-          if (!isRetryableDownloadError(err)) throw err;
-          firstErr = err;
+        let pageErr = null;
+        // 优先走页面上下文流式 fetch：走浏览器网络栈/连接复用，可能命中页面已播放视频的浏览器缓存
+        const pageFetchable = canUsePageFetch() &&
+          /^https:\/\/video(?:-s)?\.twimg\.com\//i.test(entry.url || '');
+        if (pageFetchable) {
+          try {
+            buf = await pageFetchAttempt(entry.url, onProgress, setAbort);
+          } catch (err) {
+            if (entry.aborted) throw new Error('已取消');
+            if (isSizeLimitError(err)) throw err;
+            pageErr = err;
+          }
+        }
+        if (!buf) {
+          try {
+            buf = await gmDownloadAttempt(entry.url, null, onProgress, setAbort, entry);
+          } catch (err) {
+            if (entry.aborted) throw new Error('已取消');
+            if (isSizeLimitError(err)) throw err;
+            if (!isRetryableDownloadError(err)) throw err;
+            firstErr = err;
+          }
         }
         if (!buf && firstErr) {
           await sleep(DOWNLOAD_RETRY_DELAY_MS);
@@ -785,20 +803,11 @@
             if (isSizeLimitError(err)) throw err;
             // 明确的非可重试 HTTP 状态（如 404）：直接失败，交给上层回退 API
             if (err && err.status && !isRetryableDownloadError(err)) throw err;
-            if (canUsePageFetch()) {
-              try {
-                buf = await pageFetchAttempt(entry.url, onProgress, setAbort);
-              } catch (err2) {
-                if (entry.aborted) throw new Error('已取消');
-                if (isSizeLimitError(err2)) throw err2;
-                throw (err2 && err2.status) ? err2 : firstErr;
-              }
-            } else {
-              throw (err && err.status) ? err : firstErr;
-            }
+            // 页面 fetch 已作为首选尝试过；这里不再重复尝试，直接抛出可重试状态
+            throw (err && err.status) ? err : firstErr;
           }
         }
-        if (!buf) throw firstErr || new Error('视频响应为空');
+        if (!buf) throw firstErr || pageErr || new Error('视频响应为空');
         if (entry.aborted) throw new Error('已取消');
         const size = buf.byteLength || 0;
         if (size > cfg.maxMB * 1024 * 1024) throw sizeLimitError();

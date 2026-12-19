@@ -376,7 +376,7 @@ async function openMenuOn(page, selector, menuSel, itemSel, right = true) {
   assert(downloads.length === before3, '未点击关闭菜单不应触发文件下载');
   console.log('3) 关闭菜单取消未接管预下载: PASS');
 
-  // 4) 403：GM 重试（带 Referer）→ 页面 fetch 回退成功
+  // 4) 页面 fetch 优先：x.com 环境优先走页面流式 fetch，不发 GM 下载请求
   await clearCards(page);
   await page.evaluate(url => {
     window.__twgif.clearCaches();
@@ -392,14 +392,37 @@ async function openMenuOn(page, selector, menuSel, itemSel, right = true) {
   const out4 = path.join(os.tmpdir(), 'twgif-prefetch-4.gif');
   await dl4.saveAs(out4);
   const card4 = await waitCardDone(page, 'tctm52_2133203457381384649.gif');
-  assert(card4.state === 'done' && /已(保存|复制)/.test(card4.text), '403 后重试 + 页面 fetch 回退应成功，实际: ' + JSON.stringify(card4));
+  assert(card4.state === 'done' && /已(保存|复制)/.test(card4.text), '页面 fetch 优先应成功，实际: ' + JSON.stringify(card4));
   vids = await gmVideoCalls(page);
-  assert(vids.length === 2, '403 应重试 1 次 GM 请求，实际: ' + JSON.stringify(vids));
-  assert(vids[1].referer === 'https://x.com/', '重试请求应带 Referer https://x.com/');
+  assert(vids.length === 0, '页面 fetch 成功时不应再发 GM 视频请求，实际: ' + JSON.stringify(vids));
   const pf4 = await page.evaluate(() => window.__pageFetchCalls.slice());
-  assert(pf4.length === 1 && pf4[0].url === DIRECT, 'GM 403 后应回退页面 fetch 一次，实际: ' + JSON.stringify(pf4));
+  assert(pf4.length === 1 && pf4[0].url === DIRECT, '应走页面 fetch 且只请求一次，实际: ' + JSON.stringify(pf4));
   if (fs.existsSync(out4)) fs.unlinkSync(out4);
-  console.log('4) 403 重试 + 页面 fetch 回退: PASS');
+  console.log('4) 页面 fetch 优先: PASS');
+
+  // 4b) 页面 fetch 失败（403）→ GM 下载 → 403 重试（Referer）成功
+  await clearCards(page);
+  await page.evaluate(url => {
+    window.__twgif.clearCaches();
+    window.__resetMock({
+      gm: { urls: { [url]: { failBefore: 1, failStatus: 403, delay: 8 } } },
+      pageFetch: { status: 403 },
+    });
+  }, DIRECT);
+  await openMenuOn(page, '#video-a', '#x-menu', '#x-menu [data-twgif-menu="1"]');
+  const dl4bp = page.waitForEvent('download', { timeout: 10000 });
+  await page.click('#x-menu [data-twgif-menu="1"]');
+  const dl4b = await dl4bp;
+  const out4b = path.join(os.tmpdir(), 'twgif-prefetch-4b.gif');
+  await dl4b.saveAs(out4b);
+  const card4b = await waitCardDone(page, 'tctm52_2133203457381384649.gif');
+  assert(card4b.state === 'done' && /已(保存|复制)/.test(card4b.text), '页面 fetch 失败后 GM 重试应成功，实际: ' + JSON.stringify(card4b));
+  vids = await gmVideoCalls(page);
+  assert(vids.length === 2 && vids[1].referer === 'https://x.com/', 'GM 403 应带 Referer 重试 1 次，实际: ' + JSON.stringify(vids));
+  const pf4b = await page.evaluate(() => window.__pageFetchCalls.slice());
+  assert(pf4b.length >= 1 && pf4b[0].url === DIRECT, '应先尝试过页面 fetch，实际: ' + JSON.stringify(pf4b));
+  if (fs.existsSync(out4b)) fs.unlinkSync(out4b);
+  console.log('4b) 页面 fetch 失败回退 GM + 403 Referer 重试: PASS');
 
   // 5) 403 全部失败：失败不缓存；悬停预取静默失败，点击时重新下载成功
   await page.waitForTimeout(200);

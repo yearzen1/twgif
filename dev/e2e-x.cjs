@@ -169,6 +169,7 @@ async function rightClickGifAndWait(page, index, label) {
 
   await ctx.addInitScript(() => {
     window.__TWGIF_TEST__ = true;
+    window.__twgifDisablePageFetch = true; // 本文件用 GM mock 观察请求，禁用页面 fetch 优先路径
     const store = {};
     store['twgif.save'] = { enabled: true }; // 本文件验证下载路径，预置保存开启
     window.GM_getValue = (k, d) => (k in store ? store[k] : d);
