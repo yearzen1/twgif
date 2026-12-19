@@ -373,7 +373,8 @@ async function rightClickGifAndWait(page, index, label) {
     }, 30);
   });
 
-  await page.evaluate(() => { window.__gmUrls.length = 0; });
+  // 清掉前面 hover 样式测试期间的预取缓存，确保本次点击重新走一次可观测的下载请求
+  await page.evaluate(() => { window.__twgif.clearCaches(); window.__gmUrls.length = 0; });
   const downloadPromise = page.waitForEvent('download', { timeout: 180000 });
   const clickAt = Date.now();
   await page.locator('[data-twgif-menu="1"]').click();

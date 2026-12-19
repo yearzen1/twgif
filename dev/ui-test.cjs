@@ -278,9 +278,9 @@ const waitCard = async (page, fragment) => {
 
     // ---------- 点击行为 3：普通视频菜单里的 保存视频（走 tweet-result 最高码率） ----------
     await page.keyboard.press('Escape');
+    await page.evaluate(() => { window.__twgif.clearCaches(); window.__gmUrls = []; });
     await page.mouse.click(px, py, { button: 'right' });
     await waitMenuInjected(page, false);
-    await page.evaluate(() => { window.__gmUrls = []; });
     const dl2p = page.waitForEvent('download', { timeout: 30000 });
     await page.click(`#${videoMenuId} [data-twgif-menu="video"]`);
     const dl2 = await dl2p;

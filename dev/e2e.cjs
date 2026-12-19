@@ -381,6 +381,8 @@ const readClipboard = page => page.evaluate(() => {
     }, 40);
   });
 
+  // 清掉右键预解析/缓存，确保本用例完整走一遍“解析不定进度 → 下载 → 取色 → 编码”
+  await page.evaluate(() => window.__twgif.clearCaches());
   const downloadPromise = page.waitForEvent('download', { timeout: 180000 });
   await page.click('#x-menu [data-twgif-menu="1"]');
 
@@ -515,6 +517,7 @@ const readClipboard = page => page.evaluate(() => {
   await installToastRecorder();
   const directDlPromise = page.waitForEvent('download', { timeout: 180000 });
   await page.evaluate(() => {
+    window.__twgif.clearCaches();
     window.__gmUrls = [];
     window.__twgif.runGifJob({
       id: '2133203457381384649',
@@ -555,6 +558,7 @@ const readClipboard = page => page.evaluate(() => {
   await installToastRecorder();
   const fallbackDlPromise = page.waitForEvent('download', { timeout: 180000 });
   await page.evaluate(() => {
+    window.__twgif.clearCaches();
     window.__gmUrls = [];
     window.__twgif.runGifJob({
       id: '2133203457381384649',
@@ -618,6 +622,7 @@ const readClipboard = page => page.evaluate(() => {
   // 5h) 无直链 + 首个候选（内层被引用推文）解析失败 → 依次尝试外层候选，并按命中的候选命名
   const candDlPromise = page.waitForEvent('download', { timeout: 180000 });
   await page.evaluate(() => {
+    window.__twgif.clearCaches();
     window.__gmUrls = [];
     window.__twgif.runGifJob({
       id: '0000000000000000000',

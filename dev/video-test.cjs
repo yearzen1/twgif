@@ -173,7 +173,7 @@ const waitCard = async (page, fragment) => {
   // 2) 点击普通视频的“保存视频”：API 解析最高码率 mp4 → 下载 作者_ID.mp4；不转码、不碰剪贴板
   await page.keyboard.press('Escape');
   await page.waitForTimeout(120);
-  await page.evaluate(() => { window.__gmUrls = []; });
+  await page.evaluate(() => { window.__twgif.clearCaches(); window.__gmUrls = []; });
   await page.mouse.click(px, py, { button: 'right' });
   await page.waitForTimeout(500);
   await page.evaluate(() => {
@@ -215,7 +215,7 @@ const waitCard = async (page, fragment) => {
   fs.unlinkSync(out1);
 
   // 3) GIF 推文菜单：原生 + 保存 GIF 图片 + 保存视频；保存视频直接下载源 mp4（直链，跳过 API）
-  await page.evaluate(() => { document.querySelector('#video-a').src = 'https://video.twimg.com/tweet_video/sample.mp4'; window.__gmUrls = []; });
+  await page.evaluate(() => { document.querySelector('#video-a').src = 'https://video.twimg.com/tweet_video/sample.mp4'; window.__twgif.clearCaches(); window.__gmUrls = []; });
   const abox = await page.locator('#video-a').boundingBox();
   await page.mouse.click(abox.x + abox.width / 2, abox.y + abox.height / 2, { button: 'right' });
   await page.waitForTimeout(500);
