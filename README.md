@@ -19,31 +19,34 @@
   `正在解析…`（不定进度条）→ `正在下载视频… 42%`（真实下载百分比）→ `正在取色… 67%` → `正在生成 GIF… 74%` → 完成后隐藏进度条，显示 `已保存 <作者>_<推文ID>.gif · 已复制`；失败会显示原因。
 - 支持最多 **2 个任务同时生成**，第 3 个起进入队列并显示 `排队中 · 前面还有 N 个任务`（队列上限 10）；每个任务一张独立卡片，在底部自下而上堆叠，完成后淡出移除。
 - 文件保存到浏览器默认下载目录，命名 `<作者>_<推文ID>.gif`；多个任务完成时下载会间隔 400ms 依次触发。
-- 下载完成后默认把 GIF 以 HTML 形式写入剪贴板（见下节）；脚本菜单 → `切换自动复制到剪贴板` 可开关。
+- 下载完成后默认把 GIF 以 `text/html` + `text/plain`（文件名）双格式写入剪贴板（见下节）；脚本菜单 → `切换自动复制到剪贴板` 可开关。
 - 脚本菜单 → `设置 GIF 参数`，可改：
   - 宽度：默认 `480` px（建议 320–720）
   - 帧率：默认 `12` fps（建议 8–20）
   - 最长秒数：默认 `10` s
   - 视频体积上限：默认 `80` MB
 
-## 自动复制到剪贴板（路线0，实验性）
+## 自动复制到剪贴板（路线0）
 
-下载触发后，脚本用 `GM_setClipboard(html, 'html')` 把下面这段 HTML 写进系统剪贴板：
+下载触发后，脚本用 `navigator.clipboard.write()` 一次写入两种格式的同一个 `ClipboardItem`：
 
-```html
-<img src="data:image/gif;base64,<完整 GIF 的 base64>" alt="<作者>_<推文ID>.gif">
-```
+| MIME | 内容 | 能粘到哪 |
+|---|---|---|
+| `text/html` | `<img src="data:image/gif;base64,<完整 GIF 的 base64>" alt="<作者>_<推文ID>.gif">` | 微信 4.x 实测可识别并作为**会动的 GIF** 预览、发送 |
+| `text/plain` | 文件名 `<作者>_<推文ID>.gif` | 记事本、搜索框、终端、代码编辑器等只读纯文本的应用 |
 
-- **不需要用户手势**：`GM_setClipboard` 走油猴扩展的剪贴板权限，异步生成完成后再写也不会被浏览器的用户手势限制拦住。
-- 成功时完成 toast 变为 `已保存 <文件名> · 已复制`，任务卡带 `data-clipboard="copied"`。
-- `GM_setClipboard` 不存在或抛错时只退回原来的 `已保存 <文件名>`（`data-clipboard="failed"`），不会让下载任务失败；关闭开关时 `data-clipboard="off"`、不调用剪贴板。
+- **双格式成功**：完成 toast 为 `已保存 <文件名> · 已复制`，任务卡带 `data-clipboard="copied"` 和 `data-clipboard-formats="html+text"`。
+- **回退**：Chromium 对活动标签页默认放行 `clipboard-write`，生成完成后通常无需用户手势；若 `navigator.clipboard.write` 被拒（例如生成期间切走了标签页）或不可用，则回退到 `GM_setClipboard(html, 'html')` 只写 HTML，仍显示 `已保存 <文件名> · 已复制`，但 `data-clipboard-formats="html"`（此时没有纯文本回退）。
+- **全部失败**：退回原来的 `已保存 <文件名>`（`data-clipboard="failed"`、`data-clipboard-formats="none"`），不会让下载任务失败；关闭开关时 `data-clipboard="off"`、不调用剪贴板。
 - 开关状态存在 `GM_setValue('twgif.copy', { enabled })`，默认开启；切换后弹窗提示 `已开启` / `已关闭`。
 - 多任务并发时剪贴板里保留**最后完成**的那个 GIF；下载文件与旧版逐字节一致，不改变 GIF 编码。
 
-**为什么是实验性**：纯 Web / 纯油猴不能把 `image/gif` 或文件列表（`CF_HDROP`）写进系统剪贴板，这条路线是把整个 GIF 藏进 HTML 的 data URL，**能否保留动画完全取决于粘贴方是否解析 HTML 里的 data URL**：
+**为什么以前只能粘到微信、看不到纯文本**：旧版只用 `GM_setClipboard(html, 'html')`，它只写入单一的 `CF_HTML`，没有 `CF_UNICODETEXT`。微信恰好会解析 HTML 里的 data URL，所以能动；记事本 / 搜索框只读 `text/plain`，拿不到内容就粘不出来。
 
-- 浏览器富文本编辑器通常可以；微信 / QQ 桌面版历史上对 data URL 支持不稳定（2021 年 aardio 实测 QQ 无反应）。
-- 本机微信 4.x 粘贴到「文件传输助手」输入框：若出现**会动的**预览并发送成功，路线0 成立；若粘贴无反应或只有静态首帧，说明该路线不通，需要改用本地助手写 `CF_HDROP` + 首帧位图（`CF_DIB`，可选再加 data URL HTML）。
+**为什么仍叫路线0**：纯 Web / 纯油猴不能把 `image/gif` 或文件列表（`CF_HDROP`）写进系统剪贴板，这条路线是把整个 GIF 藏进 HTML 的 data URL，**能否保留动画完全取决于粘贴方是否解析 HTML 里的 data URL**：
+
+- 本机微信 4.x 已实测能解析 `<img src="data:image/gif;base64,...">` 并保留动画（2026-12，加入纯文本回退前）；其他不支持 data URL 的软件（如部分聊天工具）依然看不到动图，需要本地助手写 `CF_HDROP` + 首帧位图（`CF_DIB`，可选再加 data URL HTML）。
+- 微信在 Windows 上同时看到 `CF_HTML` 和 `CF_TEXT` 时优先读 `CF_HTML`；如果某个版本改为粘出文件名文本而不是动图，请反馈。
 - 写剪贴板时会额外构造一份约 1.33 倍 GIF 体积的 base64 字符串，几 MB 的 GIF 内存开销可忽略。
 
 ## 与 X 原生菜单的 UI 对齐
@@ -116,7 +119,8 @@
 - 长视频如果只提供 HLS（m3u8）变体，会提示“这条推文没有视频/GIF”。
 - GIF 体积随宽度/帧率/时长增长；10 秒 480px/12fps 约 3–8MB，发微信可降到 320px/8fps。
 - 只截取视频开头 `maxSeconds` 秒，暂不支持选择起始时间。
-- 自动复制到剪贴板是实验性的 HTML data URL 方案：剪贴板里不是 `image/gif`，也不是文件列表，能否以动图粘贴取决于微信 / QQ 等目标应用是否解析 data URL；不识别时只能用本地程序写剪贴板。
+- 自动复制到剪贴板是 HTML data URL 方案：剪贴板里是 `text/html`（内嵌 data URL 的 `<img>`）+ `text/plain`（文件名），不是 `image/gif` 也不是文件列表。微信 4.x 能解析 data URL 得到动图，记事本等能粘出文件名；其他不支持 data URL 的应用无法显示动图，只能靠本地程序写剪贴板。
+- 双格式写入依赖 `navigator.clipboard.write`；生成完成时若标签页失焦被浏览器拒绝，会回退成只写 HTML（没有纯文本），微信仍可粘贴动图。
 - X 大幅改版菜单 DOM（不再用 `role="menu"` / `role="menuitem"` / “复制 GIF 地址”字样）时需要调整 `enhanceMenus`。
 - 并发最多 2 个任务，每个视频仍受 `maxMB` 上限约束，峰值内存约为单任务的 2 倍（mp4 buffer + Blob + 帧缓冲）；两个任务同时编码会互相抢 CPU，单任务完成时间变长。
 - 两个任务几乎同时完成时会连续触发两次浏览器下载，Chrome 可能弹出「是否允许此网站下载多个文件」，需要手动允许；脚本已把两次下载间隔拉开 400ms。
@@ -133,13 +137,15 @@ node --check twgif.user.js
 # 2. 准备 playwright-core（装到临时目录或 dev/node_modules）
 $env:NODE_PATH = "C:\path\to\node_modules"
 
-# 3. 剪贴板路线0单测：GM_setClipboard HTML data URL 编码/分块/异常/开关持久化
+# 3. 剪贴板路线0单测：双格式写入 / 分块编码 / GM 回退 / 开关持久化
 node dev/clipboard-test.cjs
-#    → 小 GIF 与大 GIF（跨 0x8000 分块）base64 无损还原，info=html
-#    → GM_setClipboard 抛错只返回 false，不影响任务；菜单开关持久化后重载生效
+#    → navigator.clipboard.write 写入同一 ClipboardItem 的 text/html（GIF data URL）+ text/plain（文件名）
+#    → 小 GIF 与大 GIF（跨 0x8000 分块）base64 无损还原，两个 Blob 的 MIME 正确
+#    → navigator.clipboard.write 被拒时回退 GM_setClipboard(html)，formats=["html"]
+#    → 两者都失败只返回 { ok:false, formats:[] }，不影响任务；菜单开关持久化后重载生效
 
 # 3b. 本地 harness：模拟 X 菜单 DOM + GM_* API，真实下载并转码
-#     同时校验剪贴板 HTML 内嵌 GIF 与下载文件逐字节一致、toast 带“· 已复制”
+#     同时校验剪贴板双格式、HTML 内嵌 GIF 与下载文件逐字节一致、toast 带“· 已复制”
 node dev/e2e.cjs
 #    → 右键视频 → 菜单 2 项（复制 GIF 地址 / 保存 GIF 图片）
 #    → 校验注入项与原生项计算样式逐项一致、hover 高亮一致
