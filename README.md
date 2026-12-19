@@ -1,6 +1,6 @@
 # twgif — X 推文 GIF 右键保存油猴脚本
 
-在 X（x.com / twitter.com）里右键推文中的 GIF/视频，X 原生的“复制 GIF 地址”菜单下方会多出一项 **保存 GIF 图片**；点击后在浏览器内把视频转成真正的 `.gif` 并下载。
+在 X（x.com / twitter.com）里右键推文中的 GIF/视频，X 原生的“复制 GIF 地址”菜单下方会多出一项 **保存 GIF 图片**；点击后在浏览器内把视频转成真正的 `.gif`，默认直接写入剪贴板（不下载文件），需要文件时可在脚本菜单打开保存。
 
 单文件、零外部依赖：GIF 编码器（中位切分调色板 + LZW）内联在脚本里，不需要 ffmpeg、不需要 ffmpeg.wasm、不需要本地服务。
 
@@ -16,10 +16,21 @@
 
 - 右键 GIF/视频 → 菜单出现两项：原生 `复制 GIF 地址` + 注入的 `保存 GIF 图片`（带下载箭头图标）。
 - 点击后 X 菜单自动收起，页面底部居中显示带进度条的提示卡片：
-  `正在解析…`（不定进度条）→ `正在下载视频… 42%`（真实下载百分比）→ `正在取色… 67%` → `正在生成 GIF… 74%` → 完成后隐藏进度条，显示 `已保存 <作者>_<推文ID>.gif · 已复制`；失败会显示原因。
+  `正在解析…`（不定进度条）→ `正在下载视频… 42%`（真实下载百分比）→ `正在取色… 67%` → `正在生成 GIF… 74%` → 完成后隐藏进度条并显示结果；失败会显示原因。
+- 默认只进剪贴板、**不保存文件**：完成后显示 `已复制 <作者>_<推文ID>.gif`，任务卡带 `data-saved="skipped"`。
 - 支持最多 **2 个任务同时生成**，第 3 个起进入队列并显示 `排队中 · 前面还有 N 个任务`（队列上限 10）；每个任务一张独立卡片，在底部自下而上堆叠，完成后淡出移除。
-- 文件保存到浏览器默认下载目录，命名 `<作者>_<推文ID>.gif`；多个任务完成时下载会间隔 400ms 依次触发。
-- 下载完成后默认把 GIF 以 `text/html` + `text/plain`（文件名）双格式写入剪贴板（见下节）；脚本菜单 → `切换自动复制到剪贴板` 可开关。
+- 脚本菜单 → `切换保存 GIF 文件`（默认关闭）：开启后额外保存到浏览器默认下载目录，命名 `<作者>_<推文ID>.gif`；多个任务完成时下载会间隔 400ms 依次触发。
+- 生成完成后默认把 GIF 以 `text/html` + `text/plain`（文件名）双格式写入剪贴板（见下节）；脚本菜单 → `切换自动复制到剪贴板` 可开关。
+
+完成后 toast 与任务卡状态：
+
+| 保存文件 | 自动复制 | 结果 | toast | `data-saved` / `data-clipboard` / `data-state` |
+|---|---|---|---|---|
+| 关 | 开 | 只进剪贴板 | `已复制 <文件名>` | `skipped` / `copied` / `done` |
+| 开 | 开 | 下载 + 进剪贴板 | `已保存 <文件名> · 已复制` | `saved` / `copied` / `done` |
+| 开 | 关（或复制失败） | 只下载 | `已保存 <文件名>` | `saved` / `off` 或 `failed` / `done` |
+| 关 | 开 | 剪贴板写入失败 | `复制失败：<文件名>（未保存文件）` | `skipped` / `failed` / `failed` |
+| 关 | 关 | 两者都不做 | `已生成 <文件名>（保存与复制均已关闭）` | `skipped` / `off` / `done` |
 - 脚本菜单 → `设置 GIF 参数`，可改：
   - 宽度：默认 `480` px（建议 320–720）
   - 帧率：默认 `12` fps（建议 8–20）
@@ -28,18 +39,18 @@
 
 ## 自动复制到剪贴板（路线0）
 
-下载触发后，脚本用 `navigator.clipboard.write()` 一次写入两种格式的同一个 `ClipboardItem`：
+GIF 生成完成后，脚本用 `navigator.clipboard.write()` 一次写入两种格式的同一个 `ClipboardItem`（不依赖是否保存文件）：
 
 | MIME | 内容 | 能粘到哪 |
 |---|---|---|
 | `text/html` | `<img src="data:image/gif;base64,<完整 GIF 的 base64>" alt="<作者>_<推文ID>.gif">` | 微信 4.x 实测可识别并作为**会动的 GIF** 预览、发送 |
 | `text/plain` | 文件名 `<作者>_<推文ID>.gif` | 记事本、搜索框、终端、代码编辑器等只读纯文本的应用 |
 
-- **双格式成功**：完成 toast 为 `已保存 <文件名> · 已复制`，任务卡带 `data-clipboard="copied"` 和 `data-clipboard-formats="html+text"`。
-- **回退**：Chromium 对活动标签页默认放行 `clipboard-write`，生成完成后通常无需用户手势；若 `navigator.clipboard.write` 被拒（例如生成期间切走了标签页）或不可用，则回退到 `GM_setClipboard(html, 'html')` 只写 HTML，仍显示 `已保存 <文件名> · 已复制`，但 `data-clipboard-formats="html"`（此时没有纯文本回退）。
-- **全部失败**：退回原来的 `已保存 <文件名>`（`data-clipboard="failed"`、`data-clipboard-formats="none"`），不会让下载任务失败；关闭开关时 `data-clipboard="off"`、不调用剪贴板。
-- 开关状态存在 `GM_setValue('twgif.copy', { enabled })`，默认开启；切换后弹窗提示 `已开启` / `已关闭`。
-- 多任务并发时剪贴板里保留**最后完成**的那个 GIF；下载文件与旧版逐字节一致，不改变 GIF 编码。
+- **双格式成功**：任务卡带 `data-clipboard="copied"` 和 `data-clipboard-formats="html+text"`；保存关闭时 toast 为 `已复制 <文件名>`，保存开启时为 `已保存 <文件名> · 已复制`。
+- **回退**：Chromium 对活动标签页默认放行 `clipboard-write`，生成完成后通常无需用户手势；若 `navigator.clipboard.write` 被拒（例如生成期间切走了标签页）或不可用，则回退到 `GM_setClipboard(html, 'html')` 只写 HTML，toast 仍按保存开关显示 `已复制 <文件名>` / `已保存 <文件名> · 已复制`，但 `data-clipboard-formats="html"`（此时没有纯文本回退）。
+- **全部失败**：保存开启时退回 `已保存 <文件名>`（`data-clipboard="failed"`、`data-clipboard-formats="none"`），任务仍算成功；保存关闭时因为什么都没拿到，toast 显示 `复制失败：<文件名>（未保存文件）` 且 `data-state="failed"`。关闭复制的开关时 `data-clipboard="off"`、不调用剪贴板。
+- 复制开关存在 `GM_setValue('twgif.copy', { enabled })`，默认开启；保存开关存在 `GM_setValue('twgif.save', { enabled })`，默认关闭（`{ enabled: false }` 需要显式切换后才写入）。切换后弹窗提示 `已开启` / `已关闭`。
+- 多任务并发时剪贴板里保留**最后完成**的那个 GIF；开启保存时下载文件与旧版逐字节一致，不改变 GIF 编码。
 
 **为什么以前只能粘到微信、看不到纯文本**：旧版只用 `GM_setClipboard(html, 'html')`，它只写入单一的 `CF_HTML`，没有 `CF_UNICODETEXT`。微信恰好会解析 HTML 里的 data URL，所以能动；记事本 / 搜索框只读 `text/plain`，拿不到内容就粘不出来。
 
@@ -71,7 +82,7 @@
 | `正在下载视频…` | 确定性进度：接入 `GM_xmlhttpRequest` 的 `onprogress`，`loaded / total` 实时更新宽度与右侧百分比；拿不到 `total` 时回退为不定进度 |
 | `正在取色…` | 确定性进度：抽样帧数 / 总抽样帧数 |
 | `正在生成 GIF…` | 确定性进度：已编码帧数 / 总帧数 |
-| `已保存…` / `生成失败…` | 隐藏进度条，只显示文字（3s / 5s 后淡出） |
+| `已复制…` / `已保存…` / `生成失败…` | 隐藏进度条，只显示文字（成功 3s / 失败 5s 后淡出） |
 
 - 填充宽度不设 CSS 过渡，实时等于百分比，数字与进度条始终一致。
 - 深色主题按菜单背景亮度自动切换轨道色（浅色 `rgba(15,20,25,.1)`、深色 `rgba(255,255,255,.18)`）。
@@ -123,7 +134,7 @@
 - 双格式写入依赖 `navigator.clipboard.write`；生成完成时若标签页失焦被浏览器拒绝，会回退成只写 HTML（没有纯文本），微信仍可粘贴动图。
 - X 大幅改版菜单 DOM（不再用 `role="menu"` / `role="menuitem"` / “复制 GIF 地址”字样）时需要调整 `enhanceMenus`。
 - 并发最多 2 个任务，每个视频仍受 `maxMB` 上限约束，峰值内存约为单任务的 2 倍（mp4 buffer + Blob + 帧缓冲）；两个任务同时编码会互相抢 CPU，单任务完成时间变长。
-- 两个任务几乎同时完成时会连续触发两次浏览器下载，Chrome 可能弹出「是否允许此网站下载多个文件」，需要手动允许；脚本已把两次下载间隔拉开 400ms。
+- 开启保存文件后，两个任务几乎同时完成时会连续触发两次浏览器下载，Chrome 可能弹出「是否允许此网站下载多个文件」，需要手动允许；脚本已把两次下载间隔拉开 400ms。默认不保存文件时不会触发下载。
 - 队列上限 10，超出会提示「任务队列已满」；排队中的任务仍持有右键时 `video` 的 DOM 引用，若推文已滚出虚拟列表会退回右键时的 `videoURL` 快照。
 
 ## 本地验证
@@ -142,11 +153,14 @@ node dev/clipboard-test.cjs
 #    → navigator.clipboard.write 写入同一 ClipboardItem 的 text/html（GIF data URL）+ text/plain（文件名）
 #    → 小 GIF 与大 GIF（跨 0x8000 分块）base64 无损还原，两个 Blob 的 MIME 正确
 #    → navigator.clipboard.write 被拒时回退 GM_setClipboard(html)，formats=["html"]
-#    → 两者都失败只返回 { ok:false, formats:[] }，不影响任务；菜单开关持久化后重载生效
+#    → 两者都失败只返回 { ok:false, formats:[] }，不影响任务
+#    → 默认自动复制开启、保存文件关闭；两个菜单开关各自持久化并弹窗提示，重载后生效
 
 # 3b. 本地 harness：模拟 X 菜单 DOM + GM_* API，真实下载并转码
+#     先断言默认不保存文件，再切换开启保存以跑原有下载用例
 #     同时校验剪贴板双格式、HTML 内嵌 GIF 与下载文件逐字节一致、toast 带“· 已复制”
 node dev/e2e.cjs
+#    → 默认保存关闭；切换后开启保存，toast/状态带 data-saved=saved
 #    → 右键视频 → 菜单 2 项（复制 GIF 地址 / 保存 GIF 图片）
 #    → 校验注入项与原生项计算样式逐项一致、hover 高亮一致
 #    → Escape 关菜单；重新右键不重复注入
