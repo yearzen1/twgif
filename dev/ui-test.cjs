@@ -22,9 +22,10 @@ function gmResponse(target) {
     const json = JSON.stringify({
       mediaDetails: [{
         video_info: {
+          duration_millis: 8000,
           variants: [
-            { content_type: 'video/mp4', url: 'https://video.twimg.com/ext_tw_video/test/low.mp4', bitrate: 200 },
-            { content_type: 'video/mp4', url: 'https://video.twimg.com/ext_tw_video/test/high.mp4', bitrate: 2176 },
+            { content_type: 'video/mp4', url: 'https://video.twimg.com/ext_tw_video/test/480x270/low.mp4', bitrate: 200000 },
+            { content_type: 'video/mp4', url: 'https://video.twimg.com/ext_tw_video/test/1280x720/high.mp4', bitrate: 2176000 },
           ],
         },
       }],
@@ -281,8 +282,10 @@ const waitCard = async (page, fragment) => {
     await page.evaluate(() => { window.__twgif.clearCaches(); window.__gmUrls = []; });
     await page.mouse.click(px, py, { button: 'right' });
     await waitMenuInjected(page, false);
-    const dl2p = page.waitForEvent('download', { timeout: 30000 });
     await page.click(`#${videoMenuId} [data-twgif-menu="video"]`);
+    await page.waitForSelector('[data-twgif-quality-picker] [data-twgif-quality="0"]', { state: 'visible', timeout: 3000 });
+    const dl2p = page.waitForEvent('download', { timeout: 30000 });
+    await page.click('[data-twgif-quality="0"]');
     const dl2 = await dl2p;
     const out2 = path.join(os.tmpdir(), `twgif-ui-${version}-plain-video.mp4`);
     await dl2.saveAs(out2);

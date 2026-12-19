@@ -103,10 +103,11 @@ async function installMock(page) {
           const variants = id === '777'
             ? [{ content_type: 'application/x-mpegURL', url: 'https://video.twimg.com/hls/only.m3u8' }]
             : (b.variants || [
-                { content_type: 'video/mp4', url: 'https://video.twimg.com/ext_tw_video/test/low.mp4', bitrate: 200 },
-                { content_type: 'video/mp4', url: 'https://video.twimg.com/ext_tw_video/test/high.mp4', bitrate: 2176 },
+                { content_type: 'video/mp4', url: 'https://video.twimg.com/ext_tw_video/test/480x270/low.mp4', bitrate: 200000 },
+                { content_type: 'video/mp4', url: 'https://video.twimg.com/ext_tw_video/test/1280x720/high.mp4', bitrate: 2176000 },
               ]);
-          finish({ status: 200, response: { mediaDetails: [{ video_info: { variants } }] } });
+          const durationMs = b.durationMs === undefined ? 8000 : b.durationMs;
+          finish({ status: 200, response: { mediaDetails: [{ video_info: { duration_millis: durationMs, variants } }] } });
         }, b.apiDelay == null ? 30 : b.apiDelay);
         return handle;
       }
@@ -235,8 +236,21 @@ async function openMenuOn(page, selector, menuSel, itemSel, right = true) {
     sigInfo.fixture['6psewm'] === 'cnf8yzsdzq2b' && sigInfo.fixture['7rrotj'] === '1k9ey8w48758',
     'getSignature 结果应与 react-tweet #229 基准一致，实际: ' + JSON.stringify(sigInfo.fixture));
   await page.waitForTimeout(100);
-  const dl1p = page.waitForEvent('download', { timeout: 8000 });
   await page.click('#x-menu-video [data-twgif-menu="video"]');
+  await page.waitForSelector('[data-twgif-quality-picker] [data-twgif-quality="0"]', { state: 'visible', timeout: 3000 });
+  const picker1 = await page.evaluate(() => ({
+    text: document.querySelector('[data-twgif-quality-panel]').innerText.replace(/\n+/g, ' | '),
+    count: document.querySelectorAll('[data-twgif-quality]').length,
+    best: document.querySelector('[data-twgif-quality="0"]').hasAttribute('data-twgif-quality-best'),
+    firstSizeText: document.querySelector('[data-twgif-quality="0"]').innerText,
+  }));
+  console.log('quality picker:', JSON.stringify(picker1));
+  assert(picker1.count === 2 && picker1.best, '普通视频应弹出画质面板并置顶最高画质，实际: ' + JSON.stringify(picker1));
+  assert(/720p/.test(picker1.firstSizeText) && /1280×720/.test(picker1.firstSizeText) &&
+    /2\.2 Mbps/.test(picker1.firstSizeText) && /预计约 2\.1 MB/.test(picker1.firstSizeText),
+    '最高画质项应显示分辨率、码率和预计体积，实际: ' + picker1.firstSizeText);
+  const dl1p = page.waitForEvent('download', { timeout: 8000 });
+  await page.click('[data-twgif-quality="0"]');
   const dl1 = await dl1p;
   await dl1.saveAs(path.join(os.tmpdir(), 'twgif-prefetch-1.mp4'));
   const card1 = await waitCardDone(page, 'plainuser_4444444444444444444.mp4');
@@ -246,6 +260,49 @@ async function openMenuOn(page, selector, menuSel, itemSel, right = true) {
   let vids = await gmVideoCalls(page);
   assert(vids.length === 1 && vids[0].url.endsWith('/high.mp4'), '应只下载一次最高码率 mp4，实际: ' + JSON.stringify(vids));
   console.log('1) 右键预解析 + 点击复用: PASS');
+  await clearCards(page);
+
+  // 1b) 画质面板取消不建任务；选低画质时下载对应变体
+  await page.evaluate(() => {
+    window.__twgif.clearCaches();
+    window.__resetMock({ gm: { defaultVideo: { delay: 10 } } });
+  });
+  const before1b = downloads.length;
+  await page.keyboard.press('Escape');
+  await page.mouse.click(px, py, { button: 'right' });
+  await page.waitForSelector('#x-menu-video [data-twgif-menu="video"]', { state: 'visible', timeout: 3000 });
+  await page.waitForTimeout(80);
+  await page.click('#x-menu-video [data-twgif-menu="video"]');
+  await page.waitForSelector('[data-twgif-quality-picker]', { state: 'visible', timeout: 3000 });
+  await page.click('[data-twgif-quality-cancel]');
+  await page.waitForTimeout(120);
+  const cancelState = await page.evaluate(() => ({
+    picker: !!document.querySelector('[data-twgif-quality-picker]'),
+    jobs: document.querySelectorAll('[data-twgif-job]').length,
+  }));
+  assert(!cancelState.picker && cancelState.jobs === 0, '取消画质面板不应保留面板或创建任务，实际: ' + JSON.stringify(cancelState));
+  assert(downloads.length === before1b, '取消画质面板不应触发下载');
+
+  await page.mouse.click(px, py, { button: 'right' });
+  await page.waitForSelector('#x-menu-video [data-twgif-menu="video"]', { state: 'visible', timeout: 3000 });
+  await page.waitForTimeout(80);
+  await page.click('#x-menu-video [data-twgif-menu="video"]');
+  await page.waitForSelector('[data-twgif-quality="1"]', { state: 'visible', timeout: 3000 });
+  const lowText = await page.evaluate(() => document.querySelector('[data-twgif-quality="1"]').innerText.replace(/\n+/g, ' | '));
+  assert(/270p/.test(lowText) && /480×270/.test(lowText) && /预计约 195 KB/.test(lowText),
+    '低画质项应显示对应分辨率和预计体积，实际: ' + lowText);
+  const dlLowP = page.waitForEvent('download', { timeout: 8000 });
+  await page.click('[data-twgif-quality="1"]');
+  const dlLow = await dlLowP;
+  const outLow = path.join(os.tmpdir(), 'twgif-prefetch-low.mp4');
+  await dlLow.saveAs(outLow);
+  const cardLow = await waitCardDone(page, 'plainuser_4444444444444444444.mp4');
+  assert(cardLow.state === 'done' && fs.readFileSync(outLow).equals(SAMPLE_MP4), '选择低画质应下载对应变体并保存成功');
+  const lowCalls = await gmVideoCalls(page);
+  assert(lowCalls.some(c => c.url.endsWith('/480x270/low.mp4')), '选择低画质应请求 low 变体，实际: ' + JSON.stringify(lowCalls));
+  fs.unlinkSync(outLow);
+  console.log('1b) 画质面板取消 / 选择低画质与预计体积: PASS');
+  await clearCards(page);
 
   // 2) 悬停预下载 + 点击接管：同一 URL 只请求一次
   await page.evaluate(() => {
@@ -433,8 +490,16 @@ async function openMenuOn(page, selector, menuSel, itemSel, right = true) {
   const apis9a = await gmApiCalls(page);
   assert(apis9a.length === 1, '右键应预解析一次，实际 ' + apis9a.length);
   await page.click('#x-menu-video [data-twgif-menu="video"]');
-  const card9 = await waitCardDone(page, '推文接口返回 403');
-  assert(card9.state === 'failed' && /推文接口返回 403/.test(card9.text), '解析 403 应失败并提示，实际: ' + card9.text);
+  await page.waitForFunction(() => {
+    const t = document.querySelector('#twgif-toast');
+    return !!t && getComputedStyle(t).display !== 'none' && /推文接口返回 403/.test(t.innerText);
+  }, undefined, { timeout: 5000 });
+  const notice9 = await page.evaluate(() => ({
+    text: document.querySelector('#twgif-toast').innerText.replace(/\n+/g, ' | '),
+    picker: !!document.querySelector('[data-twgif-quality-picker]'),
+  }));
+  assert(/保存失败：推文接口返回 403/.test(notice9.text) && !notice9.picker,
+    '解析 403 应失败并提示且不弹出画质面板，实际: ' + JSON.stringify(notice9));
   const apis9b = await gmApiCalls(page);
   assert(apis9b.length >= 2, '失败结果不应长期缓存，点击后应重新请求解析，实际总次数 ' + apis9b.length);
   console.log('9) 解析失败不缓存: PASS');
@@ -468,6 +533,52 @@ async function openMenuOn(page, selector, menuSel, itemSel, right = true) {
   assert(lruState.size <= 3 && lruState.first === null && lruState.last && lruState.last.status === 'done',
     '下载缓存应限制最多 3 条并淘汰最旧条目，实际: ' + JSON.stringify(lruState));
   console.log('10) 下载缓存 LRU 上限: PASS');
+
+  // 11) 缺少时长显示“体积未知”；单一变体不弹画质面板直接下载
+  await clearCards(page);
+  await page.evaluate(() => {
+    window.__twgif.clearCaches();
+    window.__resetMock({ gm: { durationMs: 0, defaultVideo: { delay: 5 } } });
+  });
+  await page.keyboard.press('Escape');
+  await page.mouse.click(px, py, { button: 'right' });
+  await page.waitForSelector('#x-menu-video [data-twgif-menu="video"]', { state: 'visible', timeout: 3000 });
+  await page.waitForTimeout(60);
+  await page.click('#x-menu-video [data-twgif-menu="video"]');
+  await page.waitForSelector('[data-twgif-quality="0"]', { state: 'visible', timeout: 3000 });
+  const missingSize = await page.evaluate(() => document.querySelector('[data-twgif-quality-panel]').innerText);
+  assert(!/预计约/.test(missingSize) && (missingSize.match(/体积未知/g) || []).length === 2,
+    '缺少时长时画质面板应显示“体积未知”，实际: ' + missingSize.replace(/\n+/g, ' | '));
+  await page.click('[data-twgif-quality-cancel]');
+
+  await page.evaluate(() => {
+    window.__twgif.clearCaches();
+    window.__resetMock({
+      gm: {
+        variants: [
+          { content_type: 'video/mp4', url: 'https://video.twimg.com/ext_tw_video/test/1280x720/only.mp4', bitrate: 2176000 },
+        ],
+        defaultVideo: { delay: 5 },
+      },
+    });
+  });
+  await page.keyboard.press('Escape');
+  await page.mouse.click(px, py, { button: 'right' });
+  await page.waitForSelector('#x-menu-video [data-twgif-menu="video"]', { state: 'visible', timeout: 3000 });
+  await page.waitForTimeout(60);
+  const onlyDlP = page.waitForEvent('download', { timeout: 8000 });
+  await page.click('#x-menu-video [data-twgif-menu="video"]');
+  const onlyDl = await onlyDlP;
+  const onlyPickerSeen = await page.evaluate(() => !!document.querySelector('[data-twgif-quality-picker]'));
+  const outOnly = path.join(os.tmpdir(), 'twgif-prefetch-only.mp4');
+  await onlyDl.saveAs(outOnly);
+  const cardOnly = await waitCardDone(page, 'plainuser_4444444444444444444.mp4');
+  const onlyCalls = await gmVideoCalls(page);
+  assert(!onlyPickerSeen && cardOnly.state === 'done' && fs.readFileSync(outOnly).equals(SAMPLE_MP4) &&
+    onlyCalls.some(c => c.url.endsWith('/only.mp4')),
+    '单一 mp4 变体应跳过画质面板直接下载，实际: ' + JSON.stringify({ onlyPickerSeen, cardOnly, onlyCalls }));
+  fs.unlinkSync(outOnly);
+  console.log('11) 体积未知回退 + 单变体免弹窗: PASS');
 
   await browser.close().catch(() => {});
   server.close();

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X 推文转 GIF
 // @namespace    https://github.com/yearzen1/twgif
-// @version      0.9.3
+// @version      0.9.4
 // @description  在 X 的 GIF/视频右键菜单里添加“保存 GIF 图片”和“保存视频”：GIF 转码后写入剪贴板（可选保存文件），视频直接保存 mp4
 // @author       yearzen1
 // @license      MIT
@@ -304,7 +304,39 @@
     return params;
   }
 
-  // 返回按码率从高到低排序的全部 mp4 变体地址；解析失败不缓存，点击时会重新尝试
+  function resolutionFromVariant(v) {
+    let width = Number(v && v.width) || 0;
+    let height = Number(v && v.height) || 0;
+    if (!width || !height) {
+      const m = String((v && v.url) || '').match(/\/(\d{2,5})x(\d{2,5})(?:[/?#]|$)/);
+      if (m) { width = Number(m[1]) || 0; height = Number(m[2]) || 0; }
+    }
+    return { width, height };
+  }
+
+  function qualityLabelForVariant(v) {
+    const { width, height } = resolutionFromVariant(v);
+    if (width && height) return Math.min(width, height) + 'p';
+    const bitrate = Number(v && v.bitrate) || 0;
+    return bitrate > 0 ? Math.round(bitrate / 1000) + ' kbps' : '视频';
+  }
+
+  function estimateVariantSize(v, durationMs) {
+    const bitrate = Number(v && v.bitrate) || 0;
+    if (!(bitrate > 0) || !(durationMs > 0)) return 0;
+    return bitrate * durationMs / 8000;
+  }
+
+  function formatEstimatedSize(bytes) {
+    if (!(bytes > 0)) return '';
+    if (bytes >= 1024 * 1024) {
+      const mb = bytes / (1024 * 1024);
+      return (mb >= 100 ? mb.toFixed(0) : mb.toFixed(1)) + ' MB';
+    }
+    return Math.max(1, Math.round(bytes / 1024)) + ' KB';
+  }
+
+  // 返回按码率从高到低排序的全部 mp4 变体；解析失败不缓存，点击时会重新尝试
   async function resolveMediaInfo(id) {
     const token = ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
     const api = new URL('https://cdn.syndication.twimg.com/tweet-result');
@@ -326,17 +358,35 @@
     }
 
     const data = res.response || {};
-    const variants = [];
+    const details = [];
+    const seen = new Set();
     for (const m of data.mediaDetails || []) {
       const info = m.video_info;
+      const durationMs = Number(info && info.duration_millis) || 0;
       for (const v of (info && info.variants) || []) {
-        if (v.content_type === 'video/mp4' && v.url) variants.push(v);
+        if (v.content_type !== 'video/mp4' || !v.url || seen.has(v.url)) continue;
+        seen.add(v.url);
+        const { width, height } = resolutionFromVariant(v);
+        details.push({
+          url: v.url,
+          bitrate: Number(v.bitrate) || 0,
+          width,
+          height,
+          durationMs,
+          quality: '',
+          sizeBytes: estimateVariantSize(v, durationMs),
+        });
       }
     }
-    if (!variants.length) throw new Error('这条推文没有视频/GIF');
+    if (!details.length) throw new Error('这条推文没有视频/GIF');
 
-    variants.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-    return { url: variants[0].url, variants: variants.map(v => v.url) };
+    details.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+    for (const d of details) d.quality = qualityLabelForVariant(d);
+    return {
+      url: details[0].url,
+      variants: details.map(d => d.url),
+      variantDetails: details,
+    };
   }
 
   async function resolveMediaURL(id) {
@@ -1309,7 +1359,7 @@
         toast('未找到推文信息', 3000);
         return;
       }
-      if (kind === 'video') enqueueVideoJob(ctx);
+      if (kind === 'video') startVideoSave(ctx);
       else enqueueGifJob(ctx);
     });
     item.addEventListener('keydown', e => {
@@ -1619,6 +1669,218 @@
     if (hideAfterMs) card.hideAfter(hideAfterMs, false);
   }
 
+  function hideNotice() {
+    if (noticeCard) noticeCard.hideAfter(0, false);
+  }
+
+  /* ==================== 画质选择 ==================== */
+
+  // 普通视频多码率变体时弹出画质面板；返回选中的变体对象，取消/Esc/点遮罩返回 null
+  function showQualityPicker(variants) {
+    return new Promise(resolve => {
+      const bg = menuTheme && menuTheme.bg && menuTheme.bg !== 'rgba(0, 0, 0, 0)'
+        ? menuTheme.bg : '#ffffff';
+      const fg = menuTheme && menuTheme.fg ? menuTheme.fg : '#0f1419';
+      const bd = menuTheme && menuTheme.border ? menuTheme.border : 'rgba(0,0,0,0.15)';
+      const dark = isDarkColor(bg);
+      const itemBg = dark ? 'rgba(255,255,255,0.07)' : 'rgba(15,20,25,0.045)';
+      const itemHover = dark ? 'rgba(255,255,255,0.14)' : 'rgba(15,20,25,0.09)';
+      const muted = dark ? 'rgba(231,233,234,0.68)' : 'rgba(15,20,25,0.6)';
+
+      const overlay = document.createElement('div');
+      overlay.setAttribute('data-twgif-quality-picker', '1');
+      overlay.style.cssText = [
+        'position:fixed;inset:0;z-index:2147483646;display:flex;align-items:center;justify-content:center;',
+        'padding:16px;box-sizing:border-box;background:rgba(0,0,0,0.35);',
+      ].join('');
+
+      const panel = document.createElement('div');
+      panel.setAttribute('role', 'dialog');
+      panel.setAttribute('aria-modal', 'true');
+      panel.setAttribute('aria-label', '选择视频画质');
+      panel.setAttribute('data-twgif-quality-panel', '1');
+      panel.style.cssText = [
+        'box-sizing:border-box;width:min(420px,100%);max-height:min(80vh,600px);overflow:auto;',
+        `background:${bg};color:${fg};border:1px solid ${bd};border-radius:16px;padding:14px;`,
+        'box-shadow:0 12px 32px rgba(0,0,0,.28);',
+        'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;',
+      ].join('');
+
+      const title = document.createElement('div');
+      title.textContent = '选择视频画质';
+      title.style.cssText = 'font-size:15px;font-weight:700;line-height:20px;margin:2px 4px 10px;';
+      panel.appendChild(title);
+
+      let done = false;
+      const onKey = e => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          finish(null);
+        }
+      };
+      const finish = value => {
+        if (done) return;
+        done = true;
+        document.removeEventListener('keydown', onKey, true);
+        overlay.remove();
+        resolve(value);
+      };
+      document.addEventListener('keydown', onKey, true);
+      overlay.addEventListener('click', e => {
+        if (e.target === overlay) finish(null);
+      });
+
+      const list = document.createElement('div');
+      list.setAttribute('role', 'listbox');
+      list.setAttribute('aria-label', '视频画质列表');
+      list.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
+
+      variants.forEach((v, idx) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.setAttribute('role', 'option');
+        btn.setAttribute('data-twgif-quality', String(idx));
+        btn.setAttribute('data-twgif-quality-url', v.url);
+        btn.setAttribute('data-twgif-quality-bitrate', String(v.bitrate || 0));
+        btn.setAttribute('data-twgif-quality-size', String(Math.round(v.sizeBytes || 0)));
+        if (idx === 0) btn.setAttribute('data-twgif-quality-best', '1');
+        btn.style.cssText = [
+          'display:flex;flex-direction:column;align-items:flex-start;gap:3px;width:100%;box-sizing:border-box;',
+          'appearance:none;-webkit-appearance:none;margin:0;font:inherit;text-align:left;cursor:pointer;',
+          `border:1px solid ${idx === 0 ? '#1d9bf0' : bd};background:${itemBg};color:${fg};`,
+          'border-radius:12px;padding:10px 12px;',
+        ].join('');
+
+        const top = document.createElement('div');
+        top.style.cssText = 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;width:100%;';
+        const q = document.createElement('span');
+        q.textContent = v.quality || '视频';
+        q.style.cssText = 'font-size:14px;font-weight:700;line-height:18px;';
+        top.appendChild(q);
+        if (idx === 0) {
+          const badge = document.createElement('span');
+          badge.textContent = '最高画质';
+          badge.style.cssText = [
+            'font-size:11px;line-height:15px;font-weight:600;padding:1px 7px;border-radius:9999px;',
+            'background:#1d9bf0;color:#fff;',
+          ].join('');
+          top.appendChild(badge);
+        }
+
+        const meta = document.createElement('div');
+        const parts = [];
+        if (v.width && v.height) parts.push(v.width + '×' + v.height);
+        if (v.bitrate > 0) parts.push((v.bitrate / 1e6).toFixed(1) + ' Mbps');
+        parts.push(v.sizeBytes > 0 ? '预计约 ' + formatEstimatedSize(v.sizeBytes) : '体积未知');
+        meta.textContent = parts.join(' · ');
+        meta.style.cssText = 'font-size:12px;line-height:16px;color:' + muted + ';';
+
+        btn.appendChild(top);
+        btn.appendChild(meta);
+        btn.addEventListener('mouseenter', () => { btn.style.background = itemHover; });
+        btn.addEventListener('mouseleave', () => { btn.style.background = itemBg; });
+        btn.addEventListener('focus', () => { btn.style.background = itemHover; });
+        btn.addEventListener('blur', () => { btn.style.background = itemBg; });
+        btn.addEventListener('click', e => {
+          e.preventDefault();
+          e.stopPropagation();
+          finish(v);
+        });
+        list.appendChild(btn);
+      });
+      panel.appendChild(list);
+
+      const cancel = document.createElement('button');
+      cancel.type = 'button';
+      cancel.setAttribute('data-twgif-quality-cancel', '1');
+      cancel.textContent = '取消';
+      cancel.style.cssText = [
+        'display:block;width:100%;box-sizing:border-box;margin-top:10px;padding:9px 12px;',
+        `border:1px solid ${bd};border-radius:9999px;background:transparent;color:${fg};`,
+        'font:inherit;font-size:13px;font-weight:600;cursor:pointer;',
+      ].join('');
+      cancel.addEventListener('click', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        finish(null);
+      });
+      panel.appendChild(cancel);
+
+      overlay.appendChild(panel);
+      document.body.appendChild(overlay);
+    });
+  }
+
+  // 不在点击保存时直接入队视频任务：先解析候选，单画质直接下载，多画质弹面板
+  async function resolveVideoCandidates(ctx) {
+    const rawCandidates = Array.isArray(ctx.candidates) && ctx.candidates.length
+      ? ctx.candidates
+      : [{ id: ctx.id, author: ctx.author }];
+    const candidates = rawCandidates.filter(c => c && c.id);
+    let lastErr = null;
+    for (const cand of candidates) {
+      try {
+        const info = await resolveMediaCached(cand.id);
+        return { info, candidate: cand };
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error('这条推文没有视频/GIF');
+  }
+
+  async function startVideoSave(ctx) {
+    if (!ctx || !ctx.id) {
+      toast('未找到推文信息', 3000);
+      return;
+    }
+    // GIF 推文 / 已有 DOM 直链：只有单一源视频，不弹画质
+    if (ctxLiveVideoURL(ctx)) {
+      enqueueVideoJob(ctx);
+      return;
+    }
+    toast('正在获取画质…', 0, 'indeterminate');
+    let resolved;
+    try {
+      resolved = await resolveVideoCandidates(ctx);
+    } catch (err) {
+      hideNotice();
+      toast('保存失败：' + String((err && err.message) || err), 5000);
+      return;
+    }
+    hideNotice();
+    const info = resolved.info;
+    const candidate = resolved.candidate;
+    let details = [];
+    if (Array.isArray(info.variantDetails) && info.variantDetails.length) {
+      details = info.variantDetails.slice();
+    } else {
+      const urls = (info.variants && info.variants.length) ? info.variants : [info.url];
+      details = urls.map((url, i) => ({
+        url,
+        bitrate: 0,
+        width: 0,
+        height: 0,
+        durationMs: 0,
+        quality: urls.length > 1 ? (i === 0 ? '高码率' : '较低码率') : '视频',
+        sizeBytes: 0,
+      }));
+    }
+    const target = { id: String(candidate.id), author: cleanAuthor(candidate.author) };
+    let chosen = details[0];
+    if (details.length > 1) {
+      chosen = await showQualityPicker(details);
+      if (!chosen) return;
+    }
+    const jobCtx = Object.assign({}, ctx, {
+      id: target.id,
+      author: target.author,
+      videoURL: chosen.url,
+    });
+    enqueueVideoJob(jobCtx);
+  }
+
   /* ==================== 下载任务 ==================== */
 
   const MAX_JOBS = 2;        // 同时运行的任务数
@@ -1712,23 +1974,9 @@
 
       if (!videoBuffer) {
         card.set('正在解析…', 'indeterminate');
-        const rawCandidates = Array.isArray(ctx.candidates) && ctx.candidates.length
-          ? ctx.candidates
-          : [{ id: ctx.id, author: ctx.author }];
-        const candidates = rawCandidates.filter(c => c && c.id);
-        let candidate = null;
-        let mediaInfo = null;
-        let lastErr = null;
-        for (const cand of candidates) {
-          try {
-            mediaInfo = await resolveMediaCached(cand.id);
-            candidate = cand;
-            break;
-          } catch (err) {
-            lastErr = err;
-          }
-        }
-        if (!candidate || !mediaInfo) throw lastErr || new Error('这条推文没有视频/GIF');
+        const resolved = await resolveVideoCandidates(ctx);
+        const mediaInfo = resolved.info;
+        const candidate = resolved.candidate;
         target = { id: String(candidate.id), author: cleanAuthor(candidate.author) };
 
         let variants = (mediaInfo.variants && mediaInfo.variants.length)
@@ -1914,6 +2162,9 @@
       enqueueGifJob,
       runVideoJob,
       enqueueVideoJob,
+      startVideoSave,
+      showQualityPicker,
+      formatEstimatedSize,
       toast,
       gifClipboardHtml,
       copyGifToClipboard,

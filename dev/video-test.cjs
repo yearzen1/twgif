@@ -24,10 +24,10 @@ function gmResponse(target) {
     const variants = id === '777'
       ? [{ content_type: 'application/x-mpegURL', url: 'https://video.twimg.com/hls/only.m3u8' }]
       : [
-          { content_type: 'video/mp4', url: 'https://video.twimg.com/ext_tw_video/test/low.mp4', bitrate: 200 },
-          { content_type: 'video/mp4', url: 'https://video.twimg.com/ext_tw_video/test/high.mp4', bitrate: 2176 },
+          { content_type: 'video/mp4', url: 'https://video.twimg.com/ext_tw_video/test/480x270/low.mp4', bitrate: 200000 },
+          { content_type: 'video/mp4', url: 'https://video.twimg.com/ext_tw_video/test/1280x720/high.mp4', bitrate: 2176000 },
         ];
-    const json = JSON.stringify({ mediaDetails: [{ video_info: { variants } }] });
+    const json = JSON.stringify({ mediaDetails: [{ video_info: { duration_millis: 8000, variants } }] });
     return { status: 200, bodyBase64: Buffer.from(json).toString('base64') };
   }
   return { status: 200, bodyBase64: SAMPLE_MP4.toString('base64') };
@@ -188,8 +188,15 @@ const waitCard = async (page, fragment) => {
       }
     }, 20);
   });
-  const dl1p = page.waitForEvent('download', { timeout: 30000 });
   await page.click('#x-menu-video [data-twgif-menu="video"]');
+  await page.waitForSelector('[data-twgif-quality-picker] [data-twgif-quality="0"]', { state: 'visible', timeout: 3000 });
+  const qualityMenu = await page.evaluate(() => Array.from(document.querySelectorAll('[data-twgif-quality]')).map(b => b.innerText.replace(/\n+/g, ' | ')));
+  console.log('plain video quality options:', JSON.stringify(qualityMenu));
+  assert(qualityMenu.length === 2 && /720p/.test(qualityMenu[0]) && /预计约 2\.1 MB/.test(qualityMenu[0]) &&
+    /270p/.test(qualityMenu[1]) && /预计约 195 KB/.test(qualityMenu[1]),
+    '普通视频应弹出画质/预计体积选项，实际: ' + JSON.stringify(qualityMenu));
+  const dl1p = page.waitForEvent('download', { timeout: 30000 });
+  await page.click('[data-twgif-quality="0"]');
   const dl1 = await dl1p;
   const out1 = path.join(os.tmpdir(), 'twgif-video-plain.mp4');
   await dl1.saveAs(out1);
@@ -203,7 +210,7 @@ const waitCard = async (page, fragment) => {
   assert(card1.text === '已保存 plainuser_4444444444444444444.mp4', '视频完成 toast 文案应为已保存 mp4，实际: ' + card1.text);
   const gm1 = await page.evaluate(() => window.__gmUrls.slice());
   console.log('plain video GM urls:', JSON.stringify(gm1));
-  assert(gm1.length === 2 && /tweet-result\?/.test(gm1[0]) && gm1[1] === 'https://video.twimg.com/ext_tw_video/test/high.mp4',
+  assert(gm1.length === 2 && /tweet-result\?/.test(gm1[0]) && gm1[1] === 'https://video.twimg.com/ext_tw_video/test/1280x720/high.mp4',
     '普通视频应走 tweet-result 并选择最高码率 mp4，实际: ' + JSON.stringify(gm1));
   const clip1 = await page.evaluate(() => ({ rich: window.__richClipCalls.length, gm: window.__clipCalls.length, log: window.__toastLog.slice(), save: window.__twgif.isSaveFileEnabled() }));
   console.log('plain video clipboard/toast log:', JSON.stringify(clip1));
