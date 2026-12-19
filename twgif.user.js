@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X 推文转 GIF
 // @namespace    https://github.com/yearzen1/twgif
-// @version      0.8.0
+// @version      0.9.0
 // @description  在 X 的 GIF 右键菜单里添加“保存 GIF 图片”，浏览器内把推文动图转成真正的 GIF 下载，并在完成后自动写入剪贴板
 // @author       yearzen1
 // @license      MIT
@@ -650,6 +650,76 @@
     video: { attr: 'video', text: '保存视频' },
   };
 
+  // 每个菜单只探测一次原生 hover 背景：
+  // 新版 X 的 hover 由 React 给原生项切换 class 加背景，克隆出来的项不在 React 树里，必须自己复现；
+  // 旧版紧凑菜单依赖 data-highlighted CSS，合成 mouseover 不会改变背景，探测不到时走原逻辑。
+  let menuHoverStates = new WeakMap();
+
+  function hasPaint(bg) {
+    if (!bg || bg === 'transparent') return false;
+    const m = String(bg).match(/^rgba?\(([^)]+)\)$/i);
+    if (!m) return true;
+    const parts = m[1].split(/[,\s/]+/).filter(Boolean);
+    return parts.length < 4 || parseFloat(parts[3]) > 0;
+  }
+
+  function getMenuHoverState(menu) {
+    let state = menuHoverStates.get(menu);
+    if (!state) {
+      state = { bg: null, probed: false, watchers: [] };
+      menuHoverStates.set(menu, state);
+    }
+    return state;
+  }
+
+  // 注意：必须在克隆完所有注入项之后再调用。探测期间原生项会短暂带上 hover class，
+  // 若先探测再克隆，克隆节点会永久带着 hover class / 背景。
+  function startMenuHoverProbe(styleAnchor, state) {
+    if (!styleAnchor || state.probed) return;
+    state.probed = true;
+    try {
+      const baseBg = getComputedStyle(styleAnchor).backgroundColor;
+      styleAnchor.dispatchEvent(new MouseEvent('mouseover', {
+        bubbles: true, cancelable: true, relatedTarget: document.body,
+      }));
+      const startedAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+      let lastBg = null;
+      let stable = 0;
+      const finish = () => {
+        try {
+          styleAnchor.dispatchEvent(new MouseEvent('mouseout', {
+            bubbles: true, cancelable: true, relatedTarget: document.body,
+          }));
+        } catch (e) { /* ignore */ }
+      };
+      const done = bg => {
+        finish();
+        if (hasPaint(bg) && bg !== baseBg) {
+          state.bg = bg;
+          for (const fn of state.watchers) { try { fn(); } catch (e) { /* ignore */ } }
+        }
+      };
+      const tick = () => {
+        if (!styleAnchor.isConnected) return;
+        const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+        const bg = getComputedStyle(styleAnchor).backgroundColor;
+        // 真实 X 的 React hover 类可能异步挂上，且背景有约 300ms 过渡：
+        // 必须等背景真正离开 baseBg 并连续 4 帧不变，才记为最终 hover 色
+        if (hasPaint(bg) && bg !== baseBg) {
+          if (bg === lastBg) stable++;
+          else { stable = 0; lastBg = bg; }
+          if (stable >= 4) { done(bg); return; }
+        }
+        if (now - startedAt > 1200) {
+          done(hasPaint(bg) && bg !== baseBg ? bg : null);
+          return;
+        }
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    } catch (e) { /* ignore */ }
+  }
+
   function findMenuLabel(item, anchorLabel) {
     const els = Array.from(item.querySelectorAll('div, span'))
       .filter(el => (el.textContent || '').trim() === anchorLabel);
@@ -676,13 +746,29 @@
     const oldIcon = item.querySelector('svg');
     if (oldIcon) oldIcon.replaceWith(downloadIconSVG());
 
-    // 克隆节点不会进 Base UI 的高亮状态，手动补 data-highlighted 让原生 hover 样式生效
-    const highlight = () => item.setAttribute('data-highlighted', '');
-    const unhighlight = () => item.removeAttribute('data-highlighted');
+    // hover：旧版 UI 手动补 data-highlighted 让 CSS 生效；
+    // 新版 UI 用探测到的原生 hover 背景内联到注入项上（主题/新版改色都会自动跟随）
+    const hoverState = opts && opts.hoverState;
+    const applyHoverBg = () => {
+      if (hoverState && hoverState.bg) item.style.backgroundColor = hoverState.bg;
+    };
+    const highlight = () => {
+      item.setAttribute('data-highlighted', '');
+      applyHoverBg();
+    };
+    const unhighlight = () => {
+      item.removeAttribute('data-highlighted');
+      item.style.backgroundColor = '';
+    };
     item.addEventListener('mouseenter', highlight);
     item.addEventListener('mouseleave', unhighlight);
     item.addEventListener('focus', highlight);
     item.addEventListener('blur', unhighlight);
+    if (hoverState) {
+      hoverState.watchers.push(() => {
+        if (item.hasAttribute('data-highlighted')) applyHoverBg();
+      });
+    }
 
     item.addEventListener('click', e => {
       e.preventDefault();
@@ -732,6 +818,7 @@
       const styleAnchor = gifNative || videoNative || nativeItems[0];
 
       captureTheme(menu, styleAnchor);
+      const hoverState = getMenuHoverState(menu);
       const hasGif = !!menu.querySelector('[data-twgif-menu="1"]');
       const hasVideo = !!menu.querySelector('[data-twgif-menu="video"]');
 
@@ -739,6 +826,7 @@
         const gifItem = makeMenuItem(gifNative, lastCtx, {
           kind: 'gif',
           anchorLabel: (gifNative.textContent || '').trim(),
+          hoverState,
         });
         gifNative.insertAdjacentElement('afterend', gifItem);
       }
@@ -748,6 +836,7 @@
         const videoItem = makeMenuItem(styleAnchor, lastCtx, {
           kind: 'video',
           anchorLabel: (styleAnchor.textContent || '').trim(),
+          hoverState,
         });
         if (gifNative) {
           const gifInjected = menu.querySelector('[data-twgif-menu="1"]');
@@ -758,6 +847,9 @@
           styleAnchor.insertAdjacentElement('afterend', videoItem);
         }
       }
+
+      // 克隆完成后再探测原生 hover 背景，避免把临时 hover class 带进注入项
+      startMenuHoverProbe(styleAnchor, hoverState);
     });
   }
 
@@ -780,6 +872,8 @@
         return;
       }
 
+      // 每次右键都是新的一次菜单会话：清空 hover 背景缓存，重新按当前主题/UI 探测
+      menuHoverStates = new WeakMap();
       const targets = collectTweetTargets(video);
       const primary = targets[0] || null;
 
