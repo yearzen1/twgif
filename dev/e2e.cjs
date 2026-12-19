@@ -140,6 +140,7 @@ const readToast = (page, sel = '#twgif-toast') => page.evaluate((selector) => {
     radius: getComputedStyle(t).borderRadius,
     clipboard: t.dataset.clipboard || '',
     clipboardFormats: t.dataset.clipboardFormats || '',
+    saved: t.dataset.saved || '',
     text: t.innerText.replace(/\n+/g, ' | '),
   };
 }, sel);
@@ -172,6 +173,18 @@ const readClipboard = page => page.evaluate(() => {
 
   await page.goto(`${base}/dev/harness.html`);
   await page.waitForFunction('window.__ready === true', null, { timeout: 15000 });
+
+  // 0) 默认不保存文件（仅复制），本文件后续要验证下载流程，先切到保存开启
+  const saveDefault = await page.evaluate(() => ({
+    enabled: typeof window.__twgif.isSaveFileEnabled === 'function' ? window.__twgif.isSaveFileEnabled() : null,
+    toggle: typeof window.__menuCommands['切换保存 GIF 文件'] === 'function',
+  }));
+  console.log('save default:', JSON.stringify(saveDefault));
+  assert(saveDefault.enabled === false, '默认应关闭保存文件，实际: ' + saveDefault.enabled);
+  assert(saveDefault.toggle, '应注册“切换保存 GIF 文件”菜单命令');
+  await page.evaluate(() => window.__menuCommands['切换保存 GIF 文件']());
+  const saveOn = await page.evaluate(() => window.__twgif.isSaveFileEnabled());
+  assert(saveOn === true, '切换后应开启保存文件');
 
   // 1) 操作栏按钮已移除
   const btnCount = await page.locator('.twgif-btn').count();
@@ -387,6 +400,7 @@ const readClipboard = page => page.evaluate(() => {
   assert(finalToast.text === '已保存 tctm52_2133203457381384649.gif · 已复制', '完成 toast 文案应正确');
   assert(finalToast.clipboard === 'copied', '完成态 data-clipboard 应为 copied，实际: ' + finalToast.clipboard);
   assert(finalToast.clipboardFormats === 'html+text', '完成态 data-clipboard-formats 应为 html+text，实际: ' + finalToast.clipboardFormats);
+  assert(finalToast.saved === 'saved', '保存开启时完成态 data-saved 应为 saved，实际: ' + finalToast.saved);
   assert(finalToast.mode === 'hidden' && finalToast.trackDisplay === 'none', '完成后进度条应隐藏');
 
   const clip0 = await readClipboard(page);

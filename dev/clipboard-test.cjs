@@ -43,12 +43,16 @@ const hasFormat = (res, f) => !!(res && res.formats && res.formats.join('+') ===
   await page.reload();
   await page.waitForFunction('window.__ready === true', null, { timeout: 15000 });
 
-  // 1) 默认开启：打开页面后菜单里能切到自动复制开关
+  // 1) 默认：自动复制开启、保存文件关闭；菜单里能切换两者
   const boot = await page.evaluate(() => ({
     hasApi: typeof window.__twgif.copyGifToClipboard === 'function',
     enabled: typeof window.__twgif.isAutoCopyEnabled === 'function' ? window.__twgif.isAutoCopyEnabled() : null,
     toggle: typeof window.__menuCommands['切换自动复制到剪贴板'] === 'function',
     enabledDefault: !('twgif.copy' in window.__store),
+    hasSaveApi: typeof window.__twgif.isSaveFileEnabled === 'function',
+    saveEnabled: typeof window.__twgif.isSaveFileEnabled === 'function' ? window.__twgif.isSaveFileEnabled() : null,
+    saveDefaultStored: 'twgif.save' in window.__store,
+    toggleSave: typeof window.__menuCommands['切换保存 GIF 文件'] === 'function',
     mockError: window.__richClipMockError || null,
   }));
   console.log('boot:', JSON.stringify(boot));
@@ -56,6 +60,9 @@ const hasFormat = (res, f) => !!(res && res.formats && res.formats.join('+') ===
   assert(boot.hasApi, '应暴露 copyGifToClipboard');
   assert(boot.enabled === true, '默认应开启自动复制到剪贴板');
   assert(boot.toggle, '应注册“切换自动复制到剪贴板”菜单命令');
+  assert(boot.hasSaveApi && boot.saveEnabled === false, '默认应关闭保存文件（仅进剪贴板）');
+  assert(!boot.saveDefaultStored, '默认不写入 twgif.save 配置');
+  assert(boot.toggleSave, '应注册“切换保存 GIF 文件”菜单命令');
 
   // 2) 小 GIF：一次写入 text/html（data URL 图片）+ text/plain（文件名），不走 GM 回退
   const small = await page.evaluate(async () => {
@@ -187,15 +194,36 @@ const hasFormat = (res, f) => !!(res && res.formats && res.formats.join('+') ===
     '第二次切换应重新开启并持久化');
   assert(/开启/.test(toggle.on.alert || ''), '开启时应 alert 提示已开启，实际: ' + toggle.on.alert);
 
-  // 7) 关闭后：经 GM_setValue 持久化，重新加载页面后关闭状态应生效
+  // 7) 保存文件开关：默认关闭，切换后持久化并弹窗提示
+  const saveToggle = await page.evaluate(() => {
+    window.__menuCommands['切换保存 GIF 文件']();
+    const on = { enabled: window.__twgif.isSaveFileEnabled(), stored: window.__store['twgif.save'], alert: window.__alerts.at(-1) };
+    window.__menuCommands['切换保存 GIF 文件']();
+    const off = { enabled: window.__twgif.isSaveFileEnabled(), stored: window.__store['twgif.save'], alert: window.__alerts.at(-1) };
+    return { on, off };
+  });
+  console.log('saveToggle:', JSON.stringify(saveToggle));
+  assert(saveToggle.on.enabled === true && saveToggle.on.stored && saveToggle.on.stored.enabled === true,
+    '第一次切换应开启保存文件并写入 twgif.save.enabled=true');
+  assert(/开启/.test(saveToggle.on.alert || ''), '开启保存文件时应 alert 提示已开启，实际: ' + saveToggle.on.alert);
+  assert(saveToggle.off.enabled === false && saveToggle.off.stored && saveToggle.off.stored.enabled === false,
+    '第二次切换应关闭保存文件并持久化');
+  assert(/关闭/.test(saveToggle.off.alert || ''), '关闭保存文件时应 alert 提示已关闭，实际: ' + saveToggle.off.alert);
+
+  // 8) 持久化：开启保存文件 + 关闭自动复制后重载，两个开关状态都应生效
   await page.evaluate(() => {
+    window.__menuCommands['切换保存 GIF 文件']();
     window.__menuCommands['切换自动复制到剪贴板']();
   });
   await page.reload();
   await page.waitForFunction('window.__ready === true', null, { timeout: 15000 });
-  const reloaded = await page.evaluate(() => window.__twgif.isAutoCopyEnabled());
-  console.log('reloaded enabled:', reloaded);
-  assert(reloaded === false, '持久化的关闭状态应在重载后生效');
+  const reloaded = await page.evaluate(() => ({
+    copy: window.__twgif.isAutoCopyEnabled(),
+    save: window.__twgif.isSaveFileEnabled(),
+  }));
+  console.log('reloaded:', JSON.stringify(reloaded));
+  assert(reloaded.copy === false, '持久化的关闭自动复制状态应在重载后生效');
+  assert(reloaded.save === true, '持久化的开启保存文件状态应在重载后生效');
 
   await browser.close();
   server.close();

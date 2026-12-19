@@ -100,6 +100,7 @@ async function rightClickQuotedGifAndWait(page) {
   await ctx.addInitScript(() => {
     window.__TWGIF_TEST__ = true;
     const store = {};
+    store['twgif.save'] = { enabled: true }; // 本文件验证下载路径，预置保存开启
     window.GM_getValue = (k, d) => (k in store ? store[k] : d);
     window.GM_setValue = (k, v) => { store[k] = v; };
     window.GM_registerMenuCommand = () => {};
