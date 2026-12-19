@@ -105,6 +105,21 @@ async function rightClickQuotedGifAndWait(page) {
     window.GM_registerMenuCommand = () => {};
     window.__clipCalls = [];
     window.GM_setClipboard = (data, info) => { window.__clipCalls.push({ data, info }); };
+    window.__richClipCalls = [];
+    window.__richClipShouldReject = false;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        write: async items => {
+          if (window.__richClipShouldReject) throw new Error('rich clipboard denied');
+          const item = items[0];
+          const types = Array.from(item.types || []);
+          const data = {};
+          for (const t of types) data[t] = await (await item.getType(t)).text();
+          window.__richClipCalls.push({ types, data });
+        },
+      },
+    });
     window.GM_xmlhttpRequest = function (o) {
       window.__gmFetch(o.url).then(env => {
         if (env.error) { if (o.onerror) o.onerror(new Error(env.error)); return; }
@@ -215,15 +230,18 @@ async function rightClickQuotedGifAndWait(page) {
   console.log('final toast:', toast);
   assert(toast.includes(`已保存 ${QUOTED_AUTHOR}_${QUOTED_ID}.gif · 已复制`), '完成 toast 应显示被引用推文文件名与已复制标记，实际: ' + toast);
   const clipQ = await page.evaluate(() => {
-    const calls = window.__clipCalls || [];
+    const calls = window.__richClipCalls || [];
     const c = calls[calls.length - 1];
     if (!c) return null;
-    const m = String(c.data).match(/^<img\s+src="data:image\/gif;base64,([^"]+)"/);
-    return { info: c.info, b64: m ? m[1] : null };
+    const html = c.data && c.data['text/html'];
+    const m = String(html || '').match(/^<img\s+src="data:image\/gif;base64,([^"]+)"/);
+    return { types: c.types || [], plain: c.data && c.data['text/plain'], b64: m ? m[1] : null };
   });
-  assert(clipQ && clipQ.info === 'html' && clipQ.b64 &&
+  assert(clipQ && clipQ.types.includes('text/html') && clipQ.types.includes('text/plain') && clipQ.b64 &&
     Buffer.from(clipQ.b64, 'base64').equals(fs.readFileSync(out)),
     '引用推文完成后剪贴板 HTML 内嵌 GIF 应与下载文件逐字节一致');
+  assert(clipQ.plain === `${QUOTED_AUTHOR}_${QUOTED_ID}.gif`,
+    '引用推文完成后剪贴板纯文本应为文件名，实际: ' + JSON.stringify(clipQ.plain));
 
   const gif = parseGif(fs.readFileSync(out));
   console.log('gif:', JSON.stringify({ width: gif.width, height: gif.height, frames: gif.frames.length }));

@@ -139,17 +139,25 @@ const readToast = (page, sel = '#twgif-toast') => page.evaluate((selector) => {
     fillBg: fill ? getComputedStyle(fill).backgroundColor : '',
     radius: getComputedStyle(t).borderRadius,
     clipboard: t.dataset.clipboard || '',
+    clipboardFormats: t.dataset.clipboardFormats || '',
     text: t.innerText.replace(/\n+/g, ' | '),
   };
 }, sel);
 
-// 从采集到的 __clipCalls 里取出最近一次 GM_setClipboard 的 HTML + base64
+// 从采集到的 __richClipCalls 里取出最近一次 navigator.clipboard.write 的双格式内容
 const readClipboard = page => page.evaluate(() => {
-  const calls = window.__clipCalls || [];
+  const calls = window.__richClipCalls || [];
   const c = calls[calls.length - 1];
   if (!c) return null;
-  const m = String(c.data).match(/^<img\s+src="data:image\/gif;base64,([^"]+)"/);
-  return { count: calls.length, info: c.info, b64: m ? m[1] : null };
+  const html = c.data && c.data['text/html'];
+  const m = String(html || '').match(/^<img\s+src="data:image\/gif;base64,([^"]+)"/);
+  return {
+    count: calls.length,
+    types: c.types || [],
+    mimes: c.mimes || {},
+    b64: m ? m[1] : null,
+    plain: c.data && c.data['text/plain'],
+  };
 });
 
 (async () => {
@@ -378,11 +386,18 @@ const readClipboard = page => page.evaluate(() => {
   console.log('final toast:', JSON.stringify(finalToast));
   assert(finalToast.text === '已保存 tctm52_2133203457381384649.gif · 已复制', '完成 toast 文案应正确');
   assert(finalToast.clipboard === 'copied', '完成态 data-clipboard 应为 copied，实际: ' + finalToast.clipboard);
+  assert(finalToast.clipboardFormats === 'html+text', '完成态 data-clipboard-formats 应为 html+text，实际: ' + finalToast.clipboardFormats);
   assert(finalToast.mode === 'hidden' && finalToast.trackDisplay === 'none', '完成后进度条应隐藏');
 
   const clip0 = await readClipboard(page);
-  console.log('clipboard:', JSON.stringify({ count: clip0 && clip0.count, info: clip0 && clip0.info, b64Len: clip0 && clip0.b64 && clip0.b64.length }));
-  assert(clip0 && clip0.info === 'html' && clip0.b64, '完成后应调用 GM_setClipboard 写入 HTML data URL');
+  console.log('clipboard:', JSON.stringify({ count: clip0 && clip0.count, types: clip0 && clip0.types, plain: clip0 && clip0.plain, b64Len: clip0 && clip0.b64 && clip0.b64.length }));
+  assert(clip0 && clip0.types.includes('text/html') && clip0.types.includes('text/plain'),
+    '完成后应通过 navigator.clipboard.write 同时写入 text/html 与 text/plain');
+  assert(clip0.plain === 'tctm52_2133203457381384649.gif',
+    '剪贴板纯文本应等于文件名，实际: ' + JSON.stringify(clip0.plain));
+  assert(clip0.mimes['text/html'] === 'text/html' && clip0.mimes['text/plain'] === 'text/plain',
+    '剪贴板两个 Blob 的 MIME 应正确，实际: ' + JSON.stringify(clip0.mimes));
+  assert(clip0.b64, '剪贴板 text/html 应以 <img src="data:image/gif;base64,..."> 开头');
   assert(Buffer.from(clip0.b64, 'base64').equals(fs.readFileSync(outPath)),
     '剪贴板 HTML 内嵌 GIF 应与下载的 out.gif 逐字节一致');
 
@@ -508,7 +523,8 @@ const readClipboard = page => page.evaluate(() => {
   console.log('direct final toast:', JSON.stringify(directToast));
   assert(directToast.text === '已保存 tctm52_2133203457381384649.gif · 已复制' && directToast.mode === 'hidden',
     '直链任务完成后应显示已保存并隐藏进度条');
-  assert(directToast.clipboard === 'copied', '直链任务完成后 data-clipboard 应为 copied');
+  assert(directToast.clipboard === 'copied' && directToast.clipboardFormats === 'html+text',
+    '直链任务完成后 data-clipboard 应为 copied、formats 为 html+text');
   assert(fs.readFileSync(directPath).equals(fs.readFileSync(outPath)), '直链任务产出的 GIF 应与 API 路径完全一致');
   fs.unlinkSync(directPath);
 
@@ -543,7 +559,8 @@ const readClipboard = page => page.evaluate(() => {
   const fallbackToast = await readToast(page, '[data-twgif-job]');
   assert(fallbackToast.text === '已保存 tctm52_2133203457381384649.gif · 已复制' && fallbackToast.mode === 'hidden',
     '回退路径完成后应显示已保存并隐藏进度条');
-  assert(fallbackToast.clipboard === 'copied', '回退路径完成后 data-clipboard 应为 copied');
+  assert(fallbackToast.clipboard === 'copied' && fallbackToast.clipboardFormats === 'html+text',
+    '回退路径完成后 data-clipboard 应为 copied、formats 为 html+text');
   assert(fs.readFileSync(fallbackPath).equals(fs.readFileSync(outPath)), '回退路径产出的 GIF 应与 API 路径完全一致');
   fs.unlinkSync(fallbackPath);
 
@@ -569,7 +586,8 @@ const readClipboard = page => page.evaluate(() => {
   const quoteToast = await readToast(page, '[data-twgif-job]');
   assert(quoteToast.text === '已保存 quoteduser_3333333333333333333.gif · 已复制',
     '引用推文 GIF 完成 toast 应使用被引用推文命名，实际: ' + quoteToast.text);
-  assert(quoteToast.clipboard === 'copied', '引用推文任务完成后 data-clipboard 应为 copied');
+  assert(quoteToast.clipboard === 'copied' && quoteToast.clipboardFormats === 'html+text',
+    '引用推文任务完成后 data-clipboard 应为 copied、formats 为 html+text');
   assert(fs.readFileSync(quotePath).equals(fs.readFileSync(outPath)),
     '引用推文下载的 GIF 应与主推文 GIF 内容一致');
   fs.unlinkSync(quotePath);

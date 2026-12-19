@@ -110,6 +110,32 @@
       window.__clipCalls.push({ data, info });
     };
 
+    // 双格式剪贴板：拦截 navigator.clipboard.write，记录 ClipboardItem 内每个 MIME 的 Blob 文本与类型
+    window.__richClipCalls = [];
+    window.__richClipShouldReject = false;
+    try {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          write: async items => {
+            if (window.__richClipShouldReject) throw new Error('rich clipboard denied');
+            const item = items[0];
+            const types = Array.from(item.types || []);
+            const data = {};
+            const mimes = {};
+            for (const t of types) {
+              const blob = await item.getType(t);
+              mimes[t] = blob.type;
+              data[t] = await blob.text();
+            }
+            window.__richClipCalls.push({ types, data, mimes });
+          },
+        },
+      });
+    } catch (e) {
+      window.__richClipMockError = String(e);
+    }
+
     // 真实 Tampermonkey 的 GM_xmlhttpRequest 不走页面 CORS；
     // harness 里统一走本地 /__gm 代理模拟这一点（curl + 系统代理）。
     window.__gmUrls = [];

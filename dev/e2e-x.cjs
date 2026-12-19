@@ -172,6 +172,26 @@ async function rightClickGifAndWait(page, index, label) {
     window.GM_registerMenuCommand = () => {};
     window.__clipCalls = [];
     window.GM_setClipboard = (data, info) => { window.__clipCalls.push({ data, info }); };
+    window.__richClipCalls = [];
+    window.__richClipShouldReject = false;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        write: async items => {
+          if (window.__richClipShouldReject) throw new Error('rich clipboard denied');
+          const item = items[0];
+          const types = Array.from(item.types || []);
+          const data = {};
+          const mimes = {};
+          for (const t of types) {
+            const blob = await item.getType(t);
+            mimes[t] = blob.type;
+            data[t] = await blob.text();
+          }
+          window.__richClipCalls.push({ types, data, mimes });
+        },
+      },
+    });
     window.__gmUrls = [];
     window.GM_xmlhttpRequest = function (o) {
       window.__gmUrls.push(o.url);
@@ -398,14 +418,27 @@ async function rightClickGifAndWait(page, index, label) {
   assert(finalToast.mode === 'hidden' && finalToast.trackDisplay === 'none', '完成后进度条应隐藏');
 
   const clipX = await page.evaluate(() => {
-    const calls = window.__clipCalls || [];
+    const calls = window.__richClipCalls || [];
     const c = calls[calls.length - 1];
     if (!c) return null;
-    const m = String(c.data).match(/^<img\s+src="data:image\/gif;base64,([^"]+)"/);
-    return { count: calls.length, info: c.info, b64: m ? m[1] : null };
+    const html = c.data && c.data['text/html'];
+    const m = String(html || '').match(/^<img\s+src="data:image\/gif;base64,([^"]+)"/);
+    return {
+      count: calls.length,
+      types: c.types || [],
+      mimes: c.mimes || {},
+      plain: c.data && c.data['text/plain'],
+      gmCalls: (window.__clipCalls || []).length,
+      b64: m ? m[1] : null,
+    };
   });
-  console.log('clipboard call:', JSON.stringify({ count: clipX && clipX.count, info: clipX && clipX.info, b64Len: clipX && clipX.b64 && clipX.b64.length }));
-  assert(clipX && clipX.info === 'html' && clipX.b64, '真实页面完成后应把 GIF 以 HTML data URL 写入剪贴板');
+  console.log('clipboard call:', JSON.stringify({ count: clipX && clipX.count, types: clipX && clipX.types, plain: clipX && clipX.plain, b64Len: clipX && clipX.b64 && clipX.b64.length }));
+  assert(clipX && clipX.types.includes('text/html') && clipX.types.includes('text/plain') && clipX.b64,
+    '真实页面完成后应同时把 GIF HTML data URL 与纯文本写入剪贴板');
+  assert(clipX.plain === 'tctm52_2133203457381384649.gif',
+    '真实页面剪贴板纯文本应为文件名，实际: ' + JSON.stringify(clipX.plain));
+  assert(clipX.mimes['text/html'] === 'text/html' && clipX.mimes['text/plain'] === 'text/plain',
+    '真实页面两个 Blob 的 MIME 应正确，实际: ' + JSON.stringify(clipX.mimes));
   assert(Buffer.from(clipX.b64, 'base64').equals(fs.readFileSync(outX)),
     '真实页面剪贴板 HTML 内嵌的 GIF 应与下载文件逐字节一致');
 
