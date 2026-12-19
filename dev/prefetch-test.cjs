@@ -636,6 +636,79 @@ async function openMenuOn(page, selector, menuSel, itemSel, right = true) {
   await page.click('[data-twgif-quality-cancel]');
   console.log('12) unified_card 视频卡片解析 + 画质面板: PASS');
 
+  // 13) 默认画质：ask 弹窗 / best 直接最高 / 480 直接低档且不弹窗；非法值回退 ask
+  await clearCards(page);
+  const qualityApi = await page.evaluate(() => {
+    const tg = window.__twgif;
+    const mk = (q, w, h) => ({ quality: q, width: w, height: h });
+    const list = [mk('1080p', 1920, 1080), mk('720p', 1280, 720), mk('480p', 854, 480)];
+    return {
+      hasMenuCommand: typeof window.__menuCommands['设置默认视频画质'],
+      defaultPref: tg.getVideoQuality(),
+      invalid: tg.setVideoQuality('bogus'),
+      pick720: tg.pickVariantByPreference(list, '720').quality,
+      pick1080: tg.pickVariantByPreference(list, '1080').quality,
+      pick480: tg.pickVariantByPreference(list, '480').quality,
+      pickBest: tg.pickVariantByPreference(list, 'best').quality,
+      pickLowest: tg.pickVariantByPreference(list, 'lowest').quality,
+      pickFallback: tg.pickVariantByPreference(list.slice(0, 2), '480').quality,
+    };
+  });
+  assert(qualityApi.hasMenuCommand === 'function' && qualityApi.defaultPref === 'ask' && qualityApi.invalid === 'ask',
+    '默认画质应为 ask 并提供菜单命令，非法值回退 ask，实际: ' + JSON.stringify(qualityApi));
+  assert(qualityApi.pick720 === '720p' && qualityApi.pick1080 === '1080p' && qualityApi.pick480 === '480p' &&
+    qualityApi.pickBest === '1080p' && qualityApi.pickLowest === '480p' && qualityApi.pickFallback === '720p',
+    '默认画质选档逻辑不正确，实际: ' + JSON.stringify(qualityApi));
+
+  // best：直接下载最高画质，不弹窗
+  await page.evaluate(() => {
+    window.__twgif.clearCaches();
+    window.__resetMock({ gm: { defaultVideo: { delay: 5 } } });
+    window.__twgif.setVideoQuality('best');
+  });
+  await page.keyboard.press('Escape');
+  await page.mouse.click(px, py, { button: 'right' });
+  await page.waitForSelector('#x-menu-video [data-twgif-menu="video"]', { state: 'visible', timeout: 3000 });
+  await page.waitForTimeout(80);
+  const bestDlP = page.waitForEvent('download', { timeout: 8000 });
+  await page.evaluate(() => document.querySelector('#x-menu-video [data-twgif-menu="video"]').click());
+  const bestDl = await bestDlP;
+  const bestPickerSeen = await page.evaluate(() => !!document.querySelector('[data-twgif-quality-picker]'));
+  const outBest = path.join(os.tmpdir(), 'twgif-prefetch-best.mp4');
+  await bestDl.saveAs(outBest);
+  const cardBest = await waitCardDone(page, 'plainuser_4444444444444444444.mp4');
+  const bestCalls = await gmVideoCalls(page);
+  assert(!bestPickerSeen && cardBest.state === 'done' && fs.readFileSync(outBest).equals(SAMPLE_MP4) &&
+    bestCalls.length === 1 && bestCalls[0].url.endsWith('/1280x720/high.mp4'),
+    '默认最高画质应直接下载 high 且不弹窗，实际: ' + JSON.stringify({ bestPickerSeen, cardBest, bestCalls }));
+  fs.unlinkSync(outBest);
+
+  // 480p：直接下载 480×270 变体，不弹窗
+  await clearCards(page);
+  await page.evaluate(() => {
+    window.__twgif.clearCaches();
+    window.__resetMock({ gm: { defaultVideo: { delay: 5 } } });
+    window.__twgif.setVideoQuality('480');
+  });
+  await page.keyboard.press('Escape');
+  await page.mouse.click(px, py, { button: 'right' });
+  await page.waitForSelector('#x-menu-video [data-twgif-menu="video"]', { state: 'visible', timeout: 3000 });
+  await page.waitForTimeout(80);
+  const lowDefP = page.waitForEvent('download', { timeout: 8000 });
+  await page.evaluate(() => document.querySelector('#x-menu-video [data-twgif-menu="video"]').click());
+  const lowDefDl = await lowDefP;
+  const lowPickerSeen = await page.evaluate(() => !!document.querySelector('[data-twgif-quality-picker]'));
+  const outLowDef = path.join(os.tmpdir(), 'twgif-prefetch-lowdef.mp4');
+  await lowDefDl.saveAs(outLowDef);
+  const cardLowDef = await waitCardDone(page, 'plainuser_4444444444444444444.mp4');
+  const lowDefCalls = await gmVideoCalls(page);
+  assert(!lowPickerSeen && cardLowDef.state === 'done' && fs.readFileSync(outLowDef).equals(SAMPLE_MP4) &&
+    lowDefCalls.length === 1 && lowDefCalls[0].url.endsWith('/480x270/low.mp4'),
+    '默认 480p 应直接下载 480×270 变体且不弹窗，实际: ' + JSON.stringify({ lowPickerSeen, cardLowDef, lowDefCalls }));
+  fs.unlinkSync(outLowDef);
+  await page.evaluate(() => window.__twgif.setVideoQuality('ask'));
+  console.log('13) 默认画质设置（best / 480p 免弹窗）: PASS');
+
   await browser.close().catch(() => {});
   server.close();
   console.log('\nprefetch-test: all passed');

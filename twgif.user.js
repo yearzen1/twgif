@@ -31,6 +31,18 @@
   const copyCfg = { enabled: !storedCopy || storedCopy.enabled !== false };
   const storedSave = GM_getValue('twgif.save', null);
   const saveCfg = { enabled: !!(storedSave && storedSave.enabled === true) };
+  const VIDEO_QUALITY_MODES = {
+    ask: '每次询问',
+    best: '最高画质',
+    '1080': '1080p',
+    '720': '720p',
+    '480': '480p',
+    lowest: '最低画质',
+  };
+  let videoQualityPref = (() => {
+    const stored = GM_getValue('twgif.videoQuality', 'ask');
+    return Object.prototype.hasOwnProperty.call(VIDEO_QUALITY_MODES, stored) ? stored : 'ask';
+  })();
 
   /* ==================== GIF 编码器 ==================== */
 
@@ -334,6 +346,37 @@
       return (mb >= 100 ? mb.toFixed(0) : mb.toFixed(1)) + ' MB';
     }
     return Math.max(1, Math.round(bytes / 1024)) + ' KB';
+  }
+
+  function getVideoQualityPref() {
+    return videoQualityPref;
+  }
+
+  function setVideoQualityPref(pref) {
+    const key = String(pref);
+    videoQualityPref = Object.prototype.hasOwnProperty.call(VIDEO_QUALITY_MODES, key) ? key : 'ask';
+    GM_setValue('twgif.videoQuality', videoQualityPref);
+    return videoQualityPref;
+  }
+
+  // 按默认档位选变体：details 已按码率从高到低排序；分辨率档选不大于上限的最高码率变体
+  function pickVariantByPreference(details, pref) {
+    if (!Array.isArray(details) || !details.length) return null;
+    if (pref === 'best') return details[0];
+    if (pref === 'lowest') return details[details.length - 1];
+    const cap = Number(pref);
+    if (cap > 0) {
+      const fits = details.find(v => {
+        let side = (v.width && v.height) ? Math.min(v.width, v.height) : 0;
+        if (!side && v.quality) {
+          const m = String(v.quality).match(/^(\d+)p$/i);
+          if (m) side = Number(m[1]) || 0;
+        }
+        return side > 0 && side <= cap;
+      });
+      return fits || details[details.length - 1];
+    }
+    return details[0];
   }
 
   // 返回按码率从高到低排序的全部 mp4 变体；解析失败不缓存，点击时会重新尝试
@@ -1884,8 +1927,12 @@
     const target = { id: String(candidate.id), author: cleanAuthor(candidate.author) };
     let chosen = details[0];
     if (details.length > 1) {
-      chosen = await showQualityPicker(details);
-      if (!chosen) return;
+      if (videoQualityPref === 'ask') {
+        chosen = await showQualityPicker(details);
+        if (!chosen) return;
+      } else {
+        chosen = pickVariantByPreference(details, videoQualityPref) || details[0];
+      }
     }
     const jobCtx = Object.assign({}, ctx, {
       id: target.id,
@@ -2117,6 +2164,32 @@
     alert('生成后保存 GIF 文件：' + (saveCfg.enabled ? '已开启' : '已关闭'));
   });
 
+  GM_registerMenuCommand('设置默认视频画质', () => {
+    const keys = Object.keys(VIDEO_QUALITY_MODES);
+    const cur = videoQualityPref;
+    const lines = keys.map((k, i) =>
+      (i + 1) + '. ' + VIDEO_QUALITY_MODES[k] + (k === cur ? '（当前）' : '')).join('\n');
+    const ans = prompt('默认视频画质（输入序号或名称；每次询问=弹窗选择）\n' + lines,
+      String(keys.indexOf(cur) + 1));
+    if (ans === null) return;
+    const raw = String(ans).trim();
+    let key = null;
+    if (/^\d+$/.test(raw)) {
+      const idx = Number(raw) - 1;
+      if (idx >= 0 && idx < keys.length) key = keys[idx];
+    } else {
+      const lower = raw.toLowerCase();
+      key = keys.find(k => k === raw || VIDEO_QUALITY_MODES[k] === raw ||
+        VIDEO_QUALITY_MODES[k].toLowerCase() === lower) || null;
+    }
+    if (!key) {
+      alert('无效选项，保持：' + VIDEO_QUALITY_MODES[videoQualityPref]);
+      return;
+    }
+    setVideoQualityPref(key);
+    alert('默认视频画质：' + VIDEO_QUALITY_MODES[videoQualityPref]);
+  });
+
   GM_registerMenuCommand('设置 GIF 参数', () => {
     const w = parseInt(prompt('GIF 宽度（像素，建议 320–720）', String(cfg.width)), 10);
     if (!w || w < 80) return;
@@ -2179,6 +2252,10 @@
       startVideoSave,
       showQualityPicker,
       formatEstimatedSize,
+      VIDEO_QUALITY_MODES,
+      getVideoQuality: getVideoQualityPref,
+      setVideoQuality: setVideoQualityPref,
+      pickVariantByPreference,
       toast,
       gifClipboardHtml,
       copyGifToClipboard,
