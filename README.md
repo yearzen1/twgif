@@ -9,8 +9,19 @@
 ## 安装
 
 1. 浏览器安装 Tampermonkey 或 Violentmonkey。
-2. 新建脚本，把 `twgif.user.js` 全文粘贴进去保存。
+2. 打开 Greasy Fork 脚本页，点「安装此脚本」：
+   <https://greasyfork.org/zh-CN/scripts/611799>
+   - 之后脚本会自动更新：每次发布新版本只需升 `@version` 并 push 到 GitHub，Greasy Fork 会同步，脚本管理器自动检查更新。
+   - **手动粘贴 `twgif.user.js` 安装的旧副本不会自动更新**，请从 Greasy Fork 安装链接重装一次。
 3. 打开带 GIF/视频的公开推文，**右键视频画面**，GIF 推文可点 `保存 GIF 图片` 或 `保存视频`，普通视频推文可点 `保存视频`。
+
+### 发布与自动更新（维护者）
+
+- 源码仓库：<https://github.com/yearzen1/twgif>，raw 地址：
+  `https://raw.githubusercontent.com/yearzen1/twgif/main/twgif.user.js`
+- Greasy Fork 脚本通过「从 URL 导入」绑定上述 raw 地址，同步方式为自动；仓库已配置 GitHub Webhook（push 事件），push 后 Greasy Fork 立即同步，并自动转为 Webhook 同步方式。
+- 发版流程：修改 `twgif.user.js` 并把 `// @version` 调高（如 `0.9.1` → `0.9.2`）→ 提交并 `git push` → Greasy Fork 拉取新版本 → 用户端脚本管理器检测到更高版本后自动更新。
+- 只改代码不升 `@version` 时，Greasy Fork 会同步代码，但脚本管理器不会提示用户更新。
 
 ## 使用
 
