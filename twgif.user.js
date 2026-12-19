@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X 推文转 GIF
 // @namespace    https://github.com/yearzen1/twgif
-// @version      0.6.1
+// @version      0.7.0
 // @description  在 X 的 GIF 右键菜单里添加“保存 GIF 图片”，浏览器内把推文动图转成真正的 GIF 下载，并在完成后自动写入剪贴板
 // @author       yearzen1
 // @license      MIT
@@ -26,9 +26,11 @@
 
   const DEFAULTS = { width: 480, fps: 12, maxSeconds: 10, maxMB: 80 };
   let cfg = Object.assign({}, DEFAULTS, GM_getValue('twgif.config', {}));
-  // 路线0（实验）：下载完成后把 GIF 以 HTML data URL 写入剪贴板，默认开启
+  // 剪贴板自动复制默认开启；保存 GIF 文件默认关闭（只进剪贴板，不下载文件）
   const storedCopy = GM_getValue('twgif.copy', null);
   const copyCfg = { enabled: !storedCopy || storedCopy.enabled !== false };
+  const storedSave = GM_getValue('twgif.save', null);
+  const saveCfg = { enabled: !!(storedSave && storedSave.enabled === true) };
 
   /* ==================== GIF 编码器 ==================== */
 
@@ -1058,14 +1060,31 @@
       }, { cooperative: activeJobs.size > 1 });
 
       const filename = target.author + '_' + target.id + '.gif';
-      await saveBlob(new Blob([gif], { type: 'image/gif' }), filename);
+      const saved = saveCfg.enabled;
+      if (saved) await saveBlob(new Blob([gif], { type: 'image/gif' }), filename);
       const copyResult = copyCfg.enabled ? await copyGifToClipboard(gif, filename) : null;
       const copied = !!(copyResult && copyResult.ok);
+      card.el.setAttribute('data-saved', saved ? 'saved' : 'skipped');
       card.el.setAttribute('data-clipboard', copyCfg.enabled ? (copied ? 'copied' : 'failed') : 'off');
       card.el.setAttribute('data-clipboard-formats', copied ? copyResult.formats.join('+') : 'none');
-      card.set('已保存 ' + filename + (copied ? ' · 已复制' : ''), null);
-      card.el.setAttribute('data-state', 'done');
-      card.hideAfter(3000, true);
+
+      let doneText;
+      let doneOk = true;
+      if (copied) {
+        doneText = saved ? '已保存 ' + filename + ' · 已复制' : '已复制 ' + filename;
+      } else if (saved) {
+        doneText = '已保存 ' + filename;
+      } else if (copyCfg.enabled) {
+        // 既不保存文件，剪贴板也没写进去：明确告知用户这次什么都没拿到
+        doneText = '复制失败：' + filename + '（未保存文件）';
+        doneOk = false;
+        console.warn('[twgif] 剪贴板复制失败，且保存文件已关闭');
+      } else {
+        doneText = '已生成 ' + filename + '（保存与复制均已关闭）';
+      }
+      card.set(doneText, null);
+      card.el.setAttribute('data-state', doneOk ? 'done' : 'failed');
+      card.hideAfter(doneOk ? 3000 : 5000, true);
     } catch (err) {
       console.error('[twgif]', err);
       card.set('生成失败：' + String((err && err.message) || err), null);
@@ -1085,9 +1104,19 @@
     GM_setValue('twgif.copy', { enabled: copyCfg.enabled });
   }
 
+  function setSaveFile(enabled) {
+    saveCfg.enabled = !!enabled;
+    GM_setValue('twgif.save', { enabled: saveCfg.enabled });
+  }
+
   GM_registerMenuCommand('切换自动复制到剪贴板', () => {
     setAutoCopy(!copyCfg.enabled);
-    alert('下载后自动复制到剪贴板：' + (copyCfg.enabled ? '已开启' : '已关闭'));
+    alert('生成后自动复制到剪贴板：' + (copyCfg.enabled ? '已开启' : '已关闭'));
+  });
+
+  GM_registerMenuCommand('切换保存 GIF 文件', () => {
+    setSaveFile(!saveCfg.enabled);
+    alert('生成后保存 GIF 文件：' + (saveCfg.enabled ? '已开启' : '已关闭'));
   });
 
   GM_registerMenuCommand('设置 GIF 参数', () => {
@@ -1130,6 +1159,7 @@
       gifClipboardHtml,
       copyGifToClipboard,
       isAutoCopyEnabled: () => copyCfg.enabled,
+      isSaveFileEnabled: () => saveCfg.enabled,
       MAX_JOBS,
       activeJobCount: () => activeJobs.size,
       queuedJobCount: () => jobQueue.length,
