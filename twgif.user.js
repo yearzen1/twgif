@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X 推文转 GIF
 // @namespace    https://github.com/yearzen1/twgif
-// @version      0.9.6
+// @version      0.9.7
 // @description  在 X 的 GIF/视频右键菜单里添加“保存 GIF 图片”和“保存视频”：GIF 转码后写入剪贴板（可选保存文件），视频直接保存 mp4
 // @author       yearzen1
 // @license      MIT
@@ -1421,6 +1421,7 @@
       // 先接管悬停预取，再触发菜单关闭/Escape，避免已被点击的任务被当成未接管预取取消
       pinCtxPrefetch(ctx);
       closeXMenu();
+      stopMenuObservation();
       if (!ctx || !ctx.id) {
         toast('未找到推文信息', 3000);
         return;
@@ -1453,11 +1454,13 @@
   const VIDEO_NATIVE_RE = /复制\s*视频\s*(地址|链接)|copy\s+video\s+(address|link)/i;
 
   function enhanceMenus() {
-    if (!lastCtx) return;
+    if (!lastCtx) return false;
+    let found = false;
     document.querySelectorAll('[role="menu"]').forEach(menu => {
       if (!isVisible(menu)) return;
       const items = Array.from(menu.querySelectorAll('[role="menuitem"]'));
       if (!items.length) return;
+      found = true;
       const nativeItems = items.filter(it => !it.hasAttribute('data-twgif-menu'));
       if (!nativeItems.length) return;
       const gifNative = nativeItems.find(it => GIF_NATIVE_RE.test((it.textContent || '').trim())) || null;
@@ -1498,6 +1501,8 @@
       // 克隆完成后再探测原生 hover 背景，避免把临时 hover class 带进注入项
       startMenuHoverProbe(styleAnchor, hoverState);
     });
+    if (found) menuSeen = true;
+    return found;
   }
 
   function closeXMenu() {
@@ -1514,6 +1519,7 @@
   document.addEventListener('contextmenu', e => {
     try {
       cancelHoverPrefetches();
+      stopMenuObservation();
       const video = findVideoAtPoint(e.clientX, e.clientY, e.target);
       if (!video) {
         lastCtx = null;
@@ -1532,8 +1538,11 @@
         videoURL: directVideoURL(video),
         video,
       } : null;
-      // 无 DOM 直链时右键即预解析，菜单打开/鼠标移动到保存项期间把 tweet-result 延迟藏起来
-      if (lastCtx) prefetchResolveForCtx(lastCtx);
+      // 只在右键菜单会话期间启用 DOM 观察；无 DOM 直链时右键即预解析，菜单打开/悬停保存项期间把延迟藏起来
+      if (lastCtx) {
+        startMenuObservation();
+        prefetchResolveForCtx(lastCtx);
+      }
       setTimeout(enhanceMenus, 30);
       setTimeout(enhanceMenus, 150);
       setTimeout(enhanceMenus, 450);
@@ -1542,21 +1551,29 @@
     }
   }, true);
 
-  // 未点击就关闭菜单时取消未接管的悬停预下载：Escape、点菜单外区域、页面滚动、下一次右键
+  // 未点击就关闭菜单时取消未接管的悬停预下载并停止观察：Escape、点菜单外区域、页面滚动、下一次右键
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape') cancelHoverPrefetches();
+    if (e.key === 'Escape') {
+      cancelHoverPrefetches();
+      stopMenuObservation();
+    }
   }, true);
   document.addEventListener('pointerdown', e => {
     const t = e.target;
     if (t && t.closest && t.closest('[data-twgif-menu]')) return;
     cancelHoverPrefetches();
+    stopMenuObservation();
   }, true);
   window.addEventListener('scroll', e => {
     const t = e.target;
     if (t && t.closest && t.closest('[role="menu"]')) return;
     cancelHoverPrefetches();
+    stopMenuObservation();
   }, true);
-  window.addEventListener('pagehide', () => cancelHoverPrefetches(), true);
+  window.addEventListener('pagehide', () => {
+    cancelHoverPrefetches();
+    stopMenuObservation();
+  }, true);
 
   /* ==================== 进度提示 ==================== */
 
@@ -2279,16 +2296,49 @@
   }
 
   let menuTimer = null;
-  new MutationObserver(() => {
+  let menuObserverActive = false;
+  let menuSeen = false;
+  let menuFallbackTimer = null;
+
+  const menuObserver = new MutationObserver(() => {
     if (!lastCtx || menuTimer) return;
     menuTimer = setTimeout(() => {
       menuTimer = null;
-      enhanceMenus();
+      const found = enhanceMenus();
+      if (menuSeen && !found) stopMenuObservation();
     }, 60);
-  }).observe(document.documentElement, {
-    childList: true,
-    subtree: true,
-    attributes: true,
-    attributeFilter: ['data-open'],
   });
+
+  function startMenuObservation() {
+    if (!menuObserverActive) {
+      menuObserver.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['data-open'],
+      });
+      menuObserverActive = true;
+    }
+    menuSeen = false;
+    if (menuFallbackTimer) clearTimeout(menuFallbackTimer);
+    menuFallbackTimer = setTimeout(() => {
+      menuFallbackTimer = null;
+      if (!menuSeen) stopMenuObservation();
+    }, 3000);
+  }
+
+  function stopMenuObservation() {
+    if (menuObserverActive) {
+      menuObserver.disconnect();
+      menuObserverActive = false;
+    }
+    if (menuTimer) {
+      clearTimeout(menuTimer);
+      menuTimer = null;
+    }
+    if (menuFallbackTimer) {
+      clearTimeout(menuFallbackTimer);
+      menuFallbackTimer = null;
+    }
+  }
 })();

@@ -237,6 +237,30 @@ const readClipboard = page => page.evaluate(() => {
   await page.keyboard.press('Escape');
   await page.waitForTimeout(200);
   assert((await page.evaluate(readMenu)) === null || !(await page.evaluate(readMenu)).visible, 'Escape 应关闭菜单');
+  const menuScansAfterClose = await page.evaluate(async () => {
+    const orig = document.querySelectorAll.bind(document);
+    let calls = 0;
+    document.querySelectorAll = function (sel) {
+      if (sel === '[role="menu"]') calls++;
+      return orig(sel);
+    };
+    try {
+      for (let i = 0; i < 4; i++) {
+        const d = document.createElement('div');
+        d.setAttribute('data-twgif-observer-test', String(i));
+        document.body.appendChild(d);
+        await new Promise(r => setTimeout(r, 70));
+        d.remove();
+        await new Promise(r => setTimeout(r, 70));
+      }
+    } finally {
+      document.querySelectorAll = orig;
+    }
+    return calls;
+  });
+  assert(menuScansAfterClose === 0,
+    '菜单关闭后 MutationObserver 不应继续扫描菜单，实际扫描 ' + menuScansAfterClose + ' 次');
+  console.log('menu observer stopped after close: true');
   await page.mouse.click(vx, vy, { button: 'right' });
   await page.waitForTimeout(500);
   const menu2 = await page.evaluate(readMenu);
