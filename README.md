@@ -123,7 +123,7 @@ GIF 生成完成后，脚本用 `navigator.clipboard.write()` 一次写入两种
 
 1. `document` 捕获阶段监听 `contextmenu`：用 `document.elementsFromPoint` 找光标下的 `<video>`（视频上层常有暂停/遮罩按钮，不能只看 `e.target`）。
 2. 沿 `video` 的祖先由近到远收集候选推文：优先取包裹视频的 `a[href*="/status/"]`，再取各层祖先里的状态链接（引用推文卡片内即被引用推文自身的链接，不依赖操作栏 `[role="group"]`），最后回退解析 `location.pathname`。第一个候选作为主推文，其余保留为接口解析的回退候选。
-3. `MutationObserver` + 短延时重试扫描可见菜单：识别原生“复制 GIF 地址”/“复制视频地址”（中英文）并分别注入 `保存 GIF 图片` / `保存视频`；文案无法识别时兜底克隆第一个原生项注入 `保存视频`。
+3. `MutationObserver` + 短延时重试扫描可见菜单：识别原生“复制 GIF 地址”/“复制视频地址”（中英文）并分别注入 `保存 GIF 图片` / `保存视频`；文案无法识别时兜底克隆第一个原生项注入 `保存视频`。DOM 观察只在右键菜单会话期间启用：菜单关闭（Escape / 点菜单外 / 滚动 / 点击注入项 / 菜单被移除）或 3 秒内未出现菜单即 `disconnect()`，不再在一次右键后永久每 60ms 扫描菜单。
 4. 点击注入项：先接管（pin）悬停预取，避免随菜单收起被取消；再收起 X 菜单（派发 `Escape`），优先在点击时重新读取 DOM 直链（`currentSrc/src/source`，X 的动画 GIF 就是 `https://video.twimg.com/tweet_video/<key>.mp4`；若 `src` 是 `blob:` 则从 `poster` 的 `/tweet_video_thumb/<key>` 推导），复用预取/缓存中的 mp4 下载（`GM_xmlhttpRequest`，带进度；未命中缓存才真正发请求）。直链不存在或下载失败时，回退到按候选 ID 由近到远请求 `cdn.syndication.twimg.com/tweet-result` 并挑最高码率的 `video/mp4` 变体，用命中候选的作者与 ID 命名文件。普通视频推文的 `<video>` 通常是 `blob:`（MSE），走 `tweet-result` 路径取最高码率 mp4；`保存视频` 任务拿到 mp4 后直接保存 `.mp4`，不再做下面的 GIF 逐帧转码/剪贴板步骤。
 5. 把 Blob 塞进隐藏的 `<video>`，按 `1/fps` 步进 `currentTime` 并等 `seeked`，`drawImage` 到 canvas；seek 采用流水线：当前帧取完像素就提前 seek 下一帧，把 seek 延迟藏在映射/LZW 编码期间，取色最后一帧后也会趁量化时预取编码首帧。
 6. 抽样 6 帧做中位切分量化（最多 256 色），每个色盒缓存通道跨度只在切分时重算；5bit/通道缓存最近色映射并内联进逐帧循环；逐帧 LZW 编码改为 `Int32Array` 哈希表 + `Uint8Array` 输出，输出带 Netscape 循环扩展的 `GIF89a`，触发下载。
