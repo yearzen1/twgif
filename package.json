@@ -1,0 +1,18 @@
+{
+  "name": "twgif",
+  "version": "0.10.0",
+  "private": true,
+  "description": "X 推文 GIF / 视频右键保存油猴脚本（源码在 src/，构建产物为根目录 twgif.user.js）",
+  "scripts": {
+    "build": "node scripts/build.cjs",
+    "check": "node scripts/build.cjs && node --check twgif.user.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yearzen1/twgif.git"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

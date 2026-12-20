@@ -1,0 +1,24 @@
+// ==UserScript==
+// @name         X 推文转 GIF
+// @namespace    https://github.com/yearzen1/twgif
+// @version      0.10.0
+// @description  在 X 的推文图片/GIF/视频右键菜单里添加“保存图片”“保存 GIF 图片”和“保存视频”：图片/GIF 默认写入剪贴板（可选择保存文件），视频直接保存 mp4
+// @author       yearzen1
+// @license      MIT
+// @match        https://x.com/*
+// @match        https://twitter.com/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @grant        GM_setClipboard
+// @grant        unsafeWindow
+// @connect      cdn.syndication.twimg.com
+// @connect      video.twimg.com
+// @connect      pbs.twimg.com
+// @run-at       document-idle
+// ==/UserScript==
+
+// MIT License
+// Copyright (c) 2026 yearzen1
+// 完整许可证文本见同目录 LICENSE 文件。允许免费使用、复制、修改、合并、发布、分发、再许可及销售本软件副本，需保留版权与许可声明。
