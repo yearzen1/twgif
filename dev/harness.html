@@ -7,6 +7,7 @@
     body { font-family: system-ui, sans-serif; padding: 24px; }
     article { display: block; border: 1px solid #ddd; border-radius: 12px; padding: 12px; margin: 12px 0; }
     video { width: 240px; height: 120px; background: #111; }
+    #image-a { display: block; width: 240px; height: 160px; object-fit: cover; background: #eee; }
     [role="group"] { margin-top: 8px; display: flex; gap: 8px; align-items: center; }
 
     /* 模拟 X 原生右键菜单的 DOM 结构：role=menu > ... > role=menuitem（图标 span + 文字 div） */
@@ -68,6 +69,12 @@
   <article id="tweet-plain-video">
     <a href="/plainuser/status/4444444444444444444"><time>now</time></a>
     <video id="video-plain" muted playsinline></video>
+    <div role="group"><button type="button">reply</button></div>
+  </article>
+
+  <article id="tweet-image">
+    <a href="/imageuser/status/5555555555555555555"><time>now</time></a>
+    <img id="image-a" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" data-tweet-src="https://pbs.twimg.com/media/testimage?format=jpg&amp;name=small" alt="tweet image">
     <div role="group"><button type="button">reply</button></div>
   </article>
 
@@ -135,6 +142,37 @@
         </div>
         <div class="x-menuitem" role="menuitem">
           <div><div dir="ltr"><span>发布视频</span></div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 旧版紧凑图片右键菜单 -->
+  <div id="x-menu-image" class="x-menu" role="menu" style="display:none">
+    <div class="x-menu-inner">
+      <div>
+        <div class="x-menuitem" role="menuitem" data-native-image="1">
+          <span class="ic">
+            <svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor" data-icon="icon-link" aria-hidden="true">
+              <path d="M14 3h7v7h-2V6.414l-9.293 9.293-1.414-1.414L17.586 5H14V3Z"></path>
+              <path d="M5 5h5V3H3v18h18v-7h-2v5H5V5Z"></path>
+            </svg>
+          </span>
+          <div class="lbl">复制图片地址</div>
+        </div>
+        <div class="x-menuitem" role="menuitem">
+          <div class="lbl">复制图片描述</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 新版图片右键菜单 -->
+  <div id="x-menu-new-image" class="x-menu new" role="menu" style="display:none">
+    <div class="x-menu-inner">
+      <div>
+        <div class="x-menuitem" role="menuitem" data-native-new-image="1">
+          <div><div dir="ltr"><span>复制图片地址</span></div></div>
         </div>
       </div>
     </div>
@@ -256,7 +294,9 @@
     const menuVideo = document.getElementById('x-menu-video');
     const menuNew = document.getElementById('x-menu-new');
     const menuNewVideo = document.getElementById('x-menu-new-video');
-    const allMenus = [menu, menuVideo, menuNew, menuNewVideo];
+    const menuImage = document.getElementById('x-menu-image');
+    const menuNewImage = document.getElementById('x-menu-new-image');
+    const allMenus = [menu, menuVideo, menuNew, menuNewVideo, menuImage, menuNewImage];
     window.__uiVersion = 'old'; // 'old' | 'new'，测试按需切换
 
     // 旧版 Base UI：hover 原生项时加 data-highlighted（注入项的 userscript 自己会加）
@@ -266,6 +306,9 @@
     const nativeVideoItem = menuVideo.querySelector('[data-native-video]');
     nativeVideoItem.addEventListener('mouseenter', () => nativeVideoItem.setAttribute('data-highlighted', ''));
     nativeVideoItem.addEventListener('mouseleave', () => nativeVideoItem.removeAttribute('data-highlighted'));
+    const nativeImageItem = menuImage.querySelector('[data-native-image]');
+    nativeImageItem.addEventListener('mouseenter', () => nativeImageItem.setAttribute('data-highlighted', ''));
+    nativeImageItem.addEventListener('mouseleave', () => nativeImageItem.removeAttribute('data-highlighted'));
 
     // 新版：真实 X 的 hover 会切换 class（不设置 data-highlighted），只对原生项生效，注入项必须自己复现 hover 样式
     function bindNewHover(m) {
@@ -284,6 +327,7 @@
     }
     bindNewHover(menuNew);
     bindNewHover(menuNewVideo);
+    bindNewHover(menuNewImage);
 
     function closeMenu() {
       allMenus.forEach(m => { m.style.display = 'none'; });
@@ -292,9 +336,9 @@
     function openMenu(x, y, which) {
       closeMenu();
       const isNew = window.__uiVersion === 'new';
-      const m = which === 'video'
-        ? (isNew ? menuNewVideo : menuVideo)
-        : (isNew ? menuNew : menu);
+      const m = which === 'image'
+        ? (isNew ? menuNewImage : menuImage)
+        : (which === 'video' ? (isNew ? menuNewVideo : menuVideo) : (isNew ? menuNew : menu));
       m.style.left = (which === 'video' ? window.innerWidth - 260 : Math.min(x + 12, window.innerWidth - 240)) + 'px';
       m.style.top = Math.min(y + 12, window.innerHeight - 150) + 'px';
       m.style.display = 'block';
@@ -309,6 +353,9 @@
       if (e.target.closest('#tweet-video, #tweet-quote')) {
         window.__resetMenu();
         openMenu(e.clientX, e.clientY, 'gif');
+      } else if (e.target.closest('#tweet-image')) {
+        window.__resetMenu();
+        openMenu(e.clientX, e.clientY, 'image');
       } else if (e.target.closest('#tweet-plain-video')) {
         window.__resetMenu();
         openMenu(e.clientX, e.clientY, 'video');
@@ -322,7 +369,7 @@
     }, true);
 
     document.addEventListener('mousedown', e => {
-      if (!e.target.closest('#x-menu, #x-menu-video, #x-menu-new, #x-menu-new-video')) closeMenu();
+      if (!e.target.closest('#x-menu, #x-menu-video, #x-menu-new, #x-menu-new-video, #x-menu-image, #x-menu-new-image')) closeMenu();
     }, true);
 
     window.__menuOpen = () => allMenus.some(m => m.style.display !== 'none');

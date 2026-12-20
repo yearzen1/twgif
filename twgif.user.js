@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X 推文转 GIF
 // @namespace    https://github.com/yearzen1/twgif
-// @version      0.9.7
-// @description  在 X 的 GIF/视频右键菜单里添加“保存 GIF 图片”和“保存视频”：GIF 转码后写入剪贴板（可选保存文件），视频直接保存 mp4
+// @version      0.10.0
+// @description  在 X 的推文图片/GIF/视频右键菜单里添加“保存图片”“保存 GIF 图片”和“保存视频”：图片/GIF 默认写入剪贴板（可选择保存文件），视频直接保存 mp4
 // @author       yearzen1
 // @license      MIT
 // @match        https://x.com/*
@@ -15,6 +15,7 @@
 // @grant        unsafeWindow
 // @connect      cdn.syndication.twimg.com
 // @connect      video.twimg.com
+// @connect      pbs.twimg.com
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -32,6 +33,8 @@
   const copyCfg = { enabled: !storedCopy || storedCopy.enabled !== false };
   const storedSave = GM_getValue('twgif.save', null);
   const saveCfg = { enabled: !!(storedSave && storedSave.enabled === true) };
+  const storedImageSave = GM_getValue('twgif.imageSave', null);
+  const imageSaveCfg = { enabled: !!(storedImageSave && storedImageSave.enabled === true) };
   const VIDEO_QUALITY_MODES = {
     ask: '每次询问',
     best: '最高画质',
@@ -524,6 +527,66 @@
     return null;
   }
 
+  /* ==================== 推文图片识别与处理 ==================== */
+
+  // 只识别 X 推文媒体图（pbs.twimg.com/media/*），避免把头像/emoji/站点图标当推文图片
+  function rawTweetImageURL(img) {
+    try {
+      if (!img || img.tagName !== 'IMG') return null;
+      for (const u of [img.currentSrc, img.src]) {
+        if (typeof u === 'string' && /^https?:\/\/pbs\.twimg\.com\/media\//i.test(u)) return u;
+      }
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  function isTweetImage(img) {
+    return !!rawTweetImageURL(img);
+  }
+
+  // 默认取原图：把 URL 里的 name=small/large/medium 改为 name=orig，保留 format
+  function directImageURL(img) {
+    const raw = rawTweetImageURL(img);
+    if (!raw) return null;
+    try {
+      const u = new URL(raw, location.href);
+      if (/(^|\.)pbs\.twimg\.com$/i.test(u.hostname) && /^\/media\//i.test(u.pathname)) {
+        u.searchParams.set('name', 'orig');
+      }
+      return u.href;
+    } catch (e) {
+      return raw;
+    }
+  }
+
+  function mimeFromImageURL(url) {
+    try {
+      const u = new URL(url, location.href);
+      const fmt = String(u.searchParams.get('format') || '').toLowerCase();
+      if (fmt === 'jpg' || fmt === 'jpeg') return 'image/jpeg';
+      if (fmt === 'png') return 'image/png';
+      if (fmt === 'webp') return 'image/webp';
+      if (fmt === 'gif') return 'image/gif';
+      const m = u.pathname.match(/\.(jpe?g|png|webp|gif)$/i);
+      if (m) return m[1].toLowerCase() === 'jpg' ? 'image/jpeg' : 'image/' + m[1].toLowerCase();
+    } catch (e) { /* ignore */ }
+    return 'image/jpeg';
+  }
+
+  function normalizeImageMime(contentType, url) {
+    const clean = String(contentType || '').split(';')[0].trim().toLowerCase();
+    if (clean === 'image/jpg') return 'image/jpeg';
+    if (/^image\/(png|jpeg|webp|gif)$/.test(clean)) return clean;
+    return mimeFromImageURL(url);
+  }
+
+  function extensionForImageMime(mime) {
+    if (mime === 'image/png') return 'png';
+    if (mime === 'image/webp') return 'webp';
+    if (mime === 'image/gif') return 'gif';
+    return 'jpg';
+  }
+
   /* ==================== 视频下载预取与缓存 ==================== */
 
   const DOWNLOAD_CACHE_TTL = 60 * 1000;
@@ -713,6 +776,110 @@
     return buf;
   }
 
+  /* ==================== 图片下载 ==================== */
+
+  function responseHeaderValue(res, name) {
+    const raw = res && (res.responseHeaders || res.headers);
+    if (typeof raw !== 'string') return '';
+    const lower = name.toLowerCase();
+    for (const line of raw.split(/\r?\n/)) {
+      const idx = line.indexOf(':');
+      if (idx < 0) continue;
+      if (line.slice(0, idx).trim().toLowerCase() === lower) return line.slice(idx + 1).trim();
+    }
+    return '';
+  }
+
+  async function pageFetchImage(url, onProgress) {
+    const fetchFn = typeof window.__twgifPageFetch === 'function'
+      ? window.__twgifPageFetch
+      : (typeof unsafeWindow !== 'undefined' && unsafeWindow.fetch
+          ? unsafeWindow.fetch.bind(unsafeWindow)
+          : window.fetch.bind(window));
+    let res;
+    try {
+      res = await fetchFn(url, { credentials: 'omit' });
+    } catch (err) {
+      throw new Error('页面图片下载失败');
+    }
+    if (!res || !res.ok) {
+      const err = new Error('图片下载失败 ' + (res ? res.status : 0));
+      err.status = res ? res.status : 0;
+      throw err;
+    }
+    const mime = normalizeImageMime(res.headers && res.headers.get ? res.headers.get('content-type') : '', url);
+    const lenHeader = res.headers && res.headers.get ? res.headers.get('content-length') : null;
+    const total = lenHeader ? Number(lenHeader) || 0 : 0;
+    let buffer;
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let loaded = 0;
+      for (;;) {
+        let part;
+        try {
+          part = await reader.read();
+        } catch (err) {
+          throw new Error('页面图片下载失败');
+        }
+        if (part.done) break;
+        if (!part.value) continue;
+        chunks.push(part.value);
+        loaded += part.value.byteLength;
+        onProgress(loaded, total);
+      }
+      const out = new Uint8Array(loaded);
+      let off = 0;
+      for (const c of chunks) {
+        out.set(c, off);
+        off += c.byteLength;
+      }
+      buffer = out.buffer;
+    } else {
+      try {
+        buffer = await res.arrayBuffer();
+      } catch (err) {
+        throw new Error('页面图片下载失败');
+      }
+      onProgress(buffer.byteLength, buffer.byteLength);
+    }
+    return { buffer, mime };
+  }
+
+  async function gmFetchImage(url, onProgress) {
+    const req = rawGmRequest({
+      method: 'GET',
+      url,
+      responseType: 'arraybuffer',
+      headers: { Referer: 'https://x.com/' },
+      onprogress: e => {
+        if (!e) return;
+        onProgress(Number(e.loaded) || 0, Number(e.total) || 0);
+      },
+    });
+    const res = await req.promise;
+    if (!res || res.status < 200 || res.status >= 300) {
+      const err = new Error('图片下载失败 ' + (res ? res.status : 0));
+      err.status = res ? res.status : 0;
+      throw err;
+    }
+    const buffer = res.response;
+    if (!buffer) throw new Error('图片响应为空');
+    const mime = normalizeImageMime(responseHeaderValue(res, 'content-type'), url);
+    onProgress(buffer.byteLength || 0, buffer.byteLength || 0);
+    return { buffer, mime };
+  }
+
+  // 优先用页面上下文 fetch（可能命中页面已加载的原图缓存），失败回退 GM_xmlhttpRequest
+  async function downloadImage(url, onProgress) {
+    if (canUsePageFetch() && /^https?:\/\/pbs\.twimg\.com\//i.test(url)) {
+      try {
+        return await pageFetchImage(url, onProgress);
+      } catch (err) { /* 页面 fetch 失败/CORS 时回退 GM */ }
+    }
+    return gmFetchImage(url, onProgress);
+  }
+
   function evictDownloadEntry(entry) {
     if (!entry) return;
     if (entry.status === 'running') return;
@@ -883,6 +1050,11 @@
     return (ctx.video && ctx.video.isConnected && directVideoURL(ctx.video)) || ctx.videoURL || null;
   }
 
+  function ctxLiveImageURL(ctx) {
+    if (!ctx) return null;
+    return (ctx.image && ctx.image.isConnected && directImageURL(ctx.image)) || ctx.imageURL || null;
+  }
+
   function cleanupHoverSession(session) {
     if (!session) return;
     hoverPrefetchSessions.delete(session);
@@ -906,7 +1078,7 @@
 
   // 右键即预解析：无 DOM 直链（普通视频 blob:）时提前请求 tweet-result
   function prefetchResolveForCtx(ctx) {
-    if (!ctx || !ctx.id) return;
+    if (!ctx || !ctx.id || ctx.kind === 'image') return;
     if (ctxLiveVideoURL(ctx)) return;
     const cand = (Array.isArray(ctx.candidates) && ctx.candidates[0]) || { id: ctx.id, author: ctx.author };
     if (!cand || !cand.id) return;
@@ -915,7 +1087,7 @@
 
   // 悬停保存菜单项时提前下载；点击时由 pinCtxPrefetch 接管，菜单关闭会取消未接管的预取
   function prefetchForCtx(ctx) {
-    if (!ctx || !ctx.id) return;
+    if (!ctx || !ctx.id || ctx.kind === 'image') return;
     let session = ctxPrefetch.get(ctx);
     if (!session) {
       session = { ctx, pinned: false, aborted: false, entry: null, timer: null };
@@ -1137,10 +1309,102 @@
     return btoa(binary);
   }
 
-  // 把整个 GIF 以 data URL 嵌进 <img>，以 HTML 形式写剪贴板；能否保留动画取决于粘贴方是否解析 data URL
-  function gifClipboardHtml(gif, filename) {
+  // 把整个图片/GIF 以 data URL 嵌进 <img>，以 HTML 形式写剪贴板；能否保留动画取决于粘贴方是否解析 data URL
+  function mediaClipboardHtml(bytes, mime, filename) {
     const alt = String(filename || 'twgif.gif').replace(/[&"<>]/g, '');
-    return '<img src="data:image/gif;base64,' + bytesToBase64(gif) + '" alt="' + alt + '">';
+    return '<img src="data:' + (mime || 'image/gif') + ';base64,' + bytesToBase64(bytes) + '" alt="' + alt + '">';
+  }
+
+  function gifClipboardHtml(gif, filename) {
+    return mediaClipboardHtml(gif, 'image/gif', filename || 'twgif.gif');
+  }
+
+  function canvasToPngBlob(canvas) {
+    return new Promise((resolve, reject) => {
+      try {
+        canvas.toBlob(blob => {
+          if (blob) resolve(blob);
+          else reject(new Error('图片转码失败'));
+        }, 'image/png');
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  function drawToPngBlob(source, width, height) {
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, width);
+    canvas.height = Math.max(1, height);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return Promise.reject(new Error('图片转码失败'));
+    ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+    return canvasToPngBlob(canvas);
+  }
+
+  // Chromium 的 ClipboardItem 只接受 image/png，这里把 jpg/webp 等先转成 PNG
+  async function imageBufferToPngBlob(buffer, mime) {
+    const srcBlob = new Blob([buffer], { type: mime || 'image/jpeg' });
+    if (mime === 'image/png') return srcBlob;
+    if (typeof createImageBitmap === 'function') {
+      let bitmap = null;
+      try {
+        bitmap = await createImageBitmap(srcBlob);
+        const blob = await drawToPngBlob(bitmap, bitmap.width, bitmap.height);
+        if (blob) return blob;
+      } catch (err) { /* 回退 <img> 解码 */ } finally {
+        if (bitmap && typeof bitmap.close === 'function') bitmap.close();
+      }
+    }
+    const url = URL.createObjectURL(srcBlob);
+    try {
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('图片解码失败'));
+        el.src = url;
+      });
+      return await drawToPngBlob(img, img.naturalWidth || img.width, img.naturalHeight || img.height);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  // 保存图片默认路线：写原生 image/png + text/plain 文件名；裁剪/不支持时回退 HTML data URL
+  async function copyImageToClipboard(buffer, mime, filename) {
+    const name = String(filename || 'twgif.png');
+    const CI = typeof ClipboardItem !== 'undefined' ? ClipboardItem
+      : (typeof window !== 'undefined' ? window.ClipboardItem : undefined);
+    let pngBlob = null;
+    try {
+      pngBlob = await imageBufferToPngBlob(buffer, mime);
+    } catch (err) {
+      console.warn('[twgif] 图片转 PNG 失败，回退 HTML 剪贴板', err);
+    }
+    if (pngBlob && typeof navigator !== 'undefined' && navigator.clipboard &&
+        typeof navigator.clipboard.write === 'function' && typeof CI === 'function') {
+      try {
+        await navigator.clipboard.write([new CI({
+          'image/png': pngBlob,
+          'text/plain': new Blob([name], { type: 'text/plain' }),
+        })]);
+        return { ok: true, formats: ['png', 'text'] };
+      } catch (err) {
+        console.warn('[twgif] image/png 剪贴板写入失败，回退 HTML data URL', err);
+      }
+    }
+    const html = mediaClipboardHtml(new Uint8Array(buffer), mime || 'image/jpeg', name);
+    if (typeof GM_setClipboard === 'function') {
+      try {
+        GM_setClipboard(html, 'html');
+        return { ok: true, formats: ['html'] };
+      } catch (err) {
+        console.warn('[twgif] GM_setClipboard 写入失败', err);
+      }
+    } else {
+      console.warn('[twgif] GM_setClipboard 不可用，跳过图片剪贴板复制');
+    }
+    return { ok: false, formats: [] };
   }
 
   // 一次写入两种剪贴板格式：
@@ -1203,7 +1467,7 @@
   // 1) 包裹 video 的链接；2) 各层祖先里的 /status/ 链接（同一祖先内按 DOM 顺序）；
   // 3) 当前页面 URL。引用推文卡片通常没有自己的 [role="group"]，但其卡片内（或包裹视频的
   // <a>）有指向被引用推文的状态链接，因此第一个候选就是被引用推文，而不是外层回复。
-  function collectTweetTargets(video) {
+  function collectTweetTargets(mediaEl) {
     const out = [];
     const seen = new Set();
     const add = t => {
@@ -1214,10 +1478,10 @@
     };
 
     try {
-      if (video.closest) add(parseStatusLink(video.closest('a[href*="/status/"]')));
+      if (mediaEl.closest) add(parseStatusLink(mediaEl.closest('a[href*="/status/"]')));
     } catch (e) { /* ignore */ }
 
-    let el = video.parentElement;
+    let el = mediaEl.parentElement;
     for (let depth = 0; el && el !== document.body && el !== document.documentElement && depth < 40; depth++, el = el.parentElement) {
       if (!el.querySelectorAll) continue;
       const links = el.querySelectorAll('a[href*="/status/"]');
@@ -1230,7 +1494,7 @@
 
   /* ==================== 右键菜单注入 ==================== */
 
-  let lastCtx = null;      // { id, author, candidates, videoURL, video }
+  let lastCtx = null;      // { kind, id, author, candidates, videoURL, imageURL, video, image }
   let menuTheme = null;    // { bg, fg, border } 取自 X 菜单本身，toast 复用
 
   function isVisible(el) {
@@ -1241,27 +1505,38 @@
     return cs.visibility !== 'hidden' && cs.display !== 'none';
   }
 
-  // 右键落点常被视频上层的按钮/遮罩挡住，所以用 elementsFromPoint 找光标下的 video
-  function findVideoAtPoint(x, y, target) {
+  // 右键落点常被媒体上层的按钮/遮罩挡住，所以用 elementsFromPoint 找光标下的 video 或推文图片
+  function findMediaAtPoint(x, y, target) {
     if (typeof document.elementsFromPoint === 'function') {
       const els = document.elementsFromPoint(x, y);
       for (const el of els) {
         if (!el || el.nodeType !== 1) continue;
-        if (el.tagName === 'VIDEO') return el;
+        if (el.tagName === 'VIDEO') return { kind: 'video', el };
+        if (el.tagName === 'IMG' && isTweetImage(el)) return { kind: 'image', el };
         if (el.querySelectorAll) {
           const vids = el.querySelectorAll('video');
           if (vids.length === 1) {
             const r = vids[0].getBoundingClientRect();
-            if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return vids[0];
+            if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return { kind: 'video', el: vids[0] };
+          }
+          for (const img of el.querySelectorAll('img')) {
+            if (!isTweetImage(img)) continue;
+            const r = img.getBoundingClientRect();
+            if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return { kind: 'image', el: img };
           }
         }
       }
     }
     if (target && target.closest) {
+      const img = target.closest('img');
+      if (img && isTweetImage(img)) return { kind: 'image', el: img };
       const art = target.closest('article');
       if (art) {
         const v = art.querySelector('video');
-        if (v) return v;
+        if (v) return { kind: 'video', el: v };
+        for (const im of art.querySelectorAll('img')) {
+          if (isTweetImage(im)) return { kind: 'image', el: im };
+        }
       }
     }
     return null;
@@ -1289,6 +1564,7 @@
   const MENU_INJECT = {
     gif: { attr: '1', text: '保存 GIF 图片' },
     video: { attr: 'video', text: '保存视频' },
+    image: { attr: 'image', text: '保存图片' },
   };
 
   // 每个菜单只探测一次原生 hover 背景：
@@ -1372,7 +1648,8 @@
   // 克隆 X 原生菜单项，保留全部 Tailwind 类，只换文字；原生项带图标时把图标换成下载箭头
   // ctx 在注入时快照，避免菜单 A 还开着时右键 B 导致 A 的点击用错推文
   function makeMenuItem(anchorItem, ctx, opts) {
-    const kind = opts && opts.kind === 'video' ? 'video' : 'gif';
+    const requested = opts && opts.kind;
+    const kind = requested === 'video' || requested === 'image' ? requested : 'gif';
     const meta = MENU_INJECT[kind];
     const item = anchorItem.cloneNode(true);
     item.removeAttribute('id');
@@ -1427,6 +1704,7 @@
         return;
       }
       if (kind === 'video') startVideoSave(ctx);
+      else if (kind === 'image') enqueueImageJob(ctx);
       else enqueueGifJob(ctx);
     });
     item.addEventListener('keydown', e => {
@@ -1452,6 +1730,7 @@
   // 真实 X 菜单文案：GIF 为“复制 GIF 地址”，普通视频为“复制视频地址”；兼容英文界面
   const GIF_NATIVE_RE = /复制\s*GIF\s*(地址|链接)|copy\s+gif\s+(address|link)/i;
   const VIDEO_NATIVE_RE = /复制\s*视频\s*(地址|链接)|copy\s+video\s+(address|link)/i;
+  const IMAGE_NATIVE_RE = /复制\s*图片\s*(地址|链接)|copy\s+image\s+(address|link)/i;
 
   function enhanceMenus() {
     if (!lastCtx) return false;
@@ -1465,10 +1744,29 @@
       if (!nativeItems.length) return;
       const gifNative = nativeItems.find(it => GIF_NATIVE_RE.test((it.textContent || '').trim())) || null;
       const videoNative = nativeItems.find(it => VIDEO_NATIVE_RE.test((it.textContent || '').trim())) || null;
-      const styleAnchor = gifNative || videoNative || nativeItems[0];
+      const imageNative = nativeItems.find(it => IMAGE_NATIVE_RE.test((it.textContent || '').trim())) || null;
+      const isImageCtx = lastCtx.kind === 'image';
+      const styleAnchor = isImageCtx
+        ? (imageNative || nativeItems[0])
+        : (gifNative || videoNative || nativeItems[0]);
 
       captureTheme(menu, styleAnchor);
       const hoverState = getMenuHoverState(menu);
+
+      if (isImageCtx) {
+        if (!menu.querySelector('[data-twgif-menu="image"]')) {
+          const anchor = imageNative || nativeItems[0];
+          const imageItem = makeMenuItem(anchor, lastCtx, {
+            kind: 'image',
+            anchorLabel: (anchor.textContent || '').trim(),
+            hoverState,
+          });
+          anchor.insertAdjacentElement('afterend', imageItem);
+        }
+        startMenuHoverProbe(styleAnchor, hoverState);
+        return;
+      }
+
       const hasGif = !!menu.querySelector('[data-twgif-menu="1"]');
       const hasVideo = !!menu.querySelector('[data-twgif-menu="video"]');
 
@@ -1520,23 +1818,27 @@
     try {
       cancelHoverPrefetches();
       stopMenuObservation();
-      const video = findVideoAtPoint(e.clientX, e.clientY, e.target);
-      if (!video) {
+      const media = findMediaAtPoint(e.clientX, e.clientY, e.target);
+      if (!media) {
         lastCtx = null;
         return;
       }
 
       // 每次右键都是新的一次菜单会话：清空 hover 背景缓存，重新按当前主题/UI 探测
       menuHoverStates = new WeakMap();
-      const targets = collectTweetTargets(video);
+      const targets = collectTweetTargets(media.el);
       const primary = targets[0] || null;
+      const isImage = media.kind === 'image';
 
       lastCtx = primary ? {
+        kind: media.kind,
         id: primary.id,
         author: primary.author,
         candidates: targets,
-        videoURL: directVideoURL(video),
-        video,
+        videoURL: isImage ? null : directVideoURL(media.el),
+        imageURL: isImage ? directImageURL(media.el) : null,
+        video: isImage ? null : media.el,
+        image: isImage ? media.el : null,
       } : null;
       // 只在右键菜单会话期间启用 DOM 观察；无 DOM 直链时右键即预解析，菜单打开/悬停保存项期间把延迟藏起来
       if (lastCtx) {
@@ -2013,6 +2315,7 @@
 
   function enqueueGifJob(ctx) { return enqueueJob(ctx, 'gif'); }
   function enqueueVideoJob(ctx) { return enqueueJob(ctx, 'video'); }
+  function enqueueImageJob(ctx) { return enqueueJob(ctx, 'image'); }
 
   // 兼容旧入口（测试与外部调用）
   function runGifJob(ctx) {
@@ -2021,6 +2324,10 @@
 
   function runVideoJob(ctx) {
     return enqueueVideoJob(ctx);
+  }
+
+  function runImageJob(ctx) {
+    return enqueueImageJob(ctx);
   }
 
   async function runJob(job) {
@@ -2045,6 +2352,43 @@
     };
 
     try {
+      if (job.type === 'image') {
+        const imageURL = ctxLiveImageURL(ctx);
+        if (!imageURL) throw new Error('未找到图片地址');
+        card.set('正在下载图片…', 0);
+        const downloaded = await downloadImage(imageURL, (loaded, total) => {
+          card.set('正在下载图片…', total > 0 ? loaded / total * 100 : 'indeterminate');
+        });
+        const mime = downloaded.mime;
+        const filename = target.author + '_' + target.id + '.' + extensionForImageMime(mime);
+        const saved = imageSaveCfg.enabled;
+        if (saved) await saveBlob(new Blob([downloaded.buffer], { type: mime }), filename);
+        if (copyCfg.enabled) card.set('正在处理图片…', 'indeterminate');
+        const copyResult = copyCfg.enabled ? await copyImageToClipboard(downloaded.buffer, mime, filename) : null;
+        const copied = !!(copyResult && copyResult.ok);
+        card.el.setAttribute('data-saved', saved ? 'saved' : 'skipped');
+        card.el.setAttribute('data-clipboard', copyCfg.enabled ? (copied ? 'copied' : 'failed') : 'off');
+        card.el.setAttribute('data-clipboard-formats', copied ? copyResult.formats.join('+') : 'none');
+
+        let doneText;
+        let doneOk = true;
+        if (copied) {
+          doneText = saved ? '已保存 ' + filename + ' · 已复制' : '已复制 ' + filename;
+        } else if (saved) {
+          doneText = '已保存 ' + filename;
+        } else if (copyCfg.enabled) {
+          doneText = '复制失败：' + filename + '（未保存文件）';
+          doneOk = false;
+          console.warn('[twgif] 图片剪贴板复制失败，且保存图片已关闭');
+        } else {
+          doneText = '已下载 ' + filename + '（保存与复制均已关闭）';
+        }
+        card.set(doneText, null);
+        card.el.setAttribute('data-state', doneOk ? 'done' : 'failed');
+        card.hideAfter(doneOk ? 3000 : 5000, true);
+        return;
+      }
+
       let videoBuffer = null;
 
       // 点击时再读一次 DOM：右键瞬间引用卡片可能还在懒加载，src/poster 稍后才就绪
@@ -2158,7 +2502,7 @@
       card.hideAfter(doneOk ? 3000 : 5000, true);
     } catch (err) {
       console.error('[twgif]', err);
-      card.set((job.type === 'video' ? '保存失败：' : '生成失败：') + String((err && err.message) || err), null);
+      card.set((job.type === 'gif' ? '生成失败：' : '保存失败：') + String((err && err.message) || err), null);
       card.el.setAttribute('data-state', 'failed');
       card.hideAfter(5000, true);
     } finally {
@@ -2180,6 +2524,11 @@
     GM_setValue('twgif.save', { enabled: saveCfg.enabled });
   }
 
+  function setImageSaveFile(enabled) {
+    imageSaveCfg.enabled = !!enabled;
+    GM_setValue('twgif.imageSave', { enabled: imageSaveCfg.enabled });
+  }
+
   GM_registerMenuCommand('切换自动复制到剪贴板', () => {
     setAutoCopy(!copyCfg.enabled);
     alert('生成后自动复制到剪贴板：' + (copyCfg.enabled ? '已开启' : '已关闭'));
@@ -2188,6 +2537,11 @@
   GM_registerMenuCommand('切换保存 GIF 文件', () => {
     setSaveFile(!saveCfg.enabled);
     alert('生成后保存 GIF 文件：' + (saveCfg.enabled ? '已开启' : '已关闭'));
+  });
+
+  GM_registerMenuCommand('切换保存图片文件', () => {
+    setImageSaveFile(!imageSaveCfg.enabled);
+    alert('生成后保存图片文件：' + (imageSaveCfg.enabled ? '已开启' : '已关闭'));
   });
 
   GM_registerMenuCommand('设置默认视频画质', () => {
@@ -2244,6 +2598,10 @@
       resolveMediaInfo,
       getSignature,
       directVideoURL,
+      directImageURL,
+      isTweetImage,
+      imageBufferToPngBlob,
+      copyImageToClipboard,
       prefetchResolveForCtx,
       prefetchForCtx,
       pinCtxPrefetch,
@@ -2275,6 +2633,8 @@
       enqueueGifJob,
       runVideoJob,
       enqueueVideoJob,
+      runImageJob,
+      enqueueImageJob,
       startVideoSave,
       showQualityPicker,
       formatEstimatedSize,
@@ -2287,6 +2647,7 @@
       copyGifToClipboard,
       isAutoCopyEnabled: () => copyCfg.enabled,
       isSaveFileEnabled: () => saveCfg.enabled,
+      isImageSaveFileEnabled: () => imageSaveCfg.enabled,
       MAX_JOBS,
       activeJobCount: () => activeJobs.size,
       queuedJobCount: () => jobQueue.length,
