@@ -1,6 +1,6 @@
 # twgif — X 推文 GIF / 视频右键保存油猴脚本
 
-在 X（x.com / twitter.com）里右键推文中的 GIF/视频，菜单里会多出 **保存 GIF 图片**（GIF 推文）和 **保存视频** 两项：前者在浏览器内把视频转成真正的 `.gif`，默认直接写入剪贴板（不下载文件）；后者把原始 `.mp4` 直接下载到本地。
+在 X（x.com / twitter.com）里右键推文中的图片/GIF/视频，菜单里会多出 **保存图片**、**保存 GIF 图片**（GIF 推文）和 **保存视频**：图片默认把原图以原生 `image/png` + 文件名写入剪贴板（不下载文件）；GIF 在浏览器内转成真正的 `.gif`，默认直接写入剪贴板（不下载文件）；视频把原始 `.mp4` 直接下载到本地。
 
 单文件、零外部依赖：GIF 编码器（中位切分调色板 + LZW）内联在脚本里，不需要 ffmpeg、不需要 ffmpeg.wasm、不需要本地服务。
 
@@ -13,7 +13,7 @@
    <https://greasyfork.org/zh-CN/scripts/611799>
    - 之后脚本会自动更新：每次发布新版本只需升 `@version` 并 push 到 GitHub，Greasy Fork 会同步，脚本管理器自动检查更新。
    - **手动粘贴 `twgif.user.js` 安装的旧副本不会自动更新**，请从 Greasy Fork 安装链接重装一次。
-3. 打开带 GIF/视频的公开推文，**右键视频画面**，GIF 推文可点 `保存 GIF 图片` 或 `保存视频`，普通视频推文可点 `保存视频`。
+3. 打开带图片/GIF/视频的公开推文，**右键图片或视频画面**：图片推文点 `保存图片`，GIF 推文可点 `保存 GIF 图片` 或 `保存视频`，普通视频推文可点 `保存视频`。
 
 ### 发布与自动更新（维护者）
 
@@ -25,11 +25,14 @@
 
 ## 使用
 
+- 右键 **推文图片** → 菜单出现原生 `复制图片地址` + 注入的 `保存图片`（`data-twgif-menu="image"`）；不会注入 GIF/视频项。
 - 右键 **GIF 推文** → 菜单出现三项：原生 `复制 GIF 地址` + 注入的 `保存 GIF 图片`（`data-twgif-menu="1"`）+ 注入的 `保存视频`（`data-twgif-menu="video"`）。
 - 右键 **普通视频推文** → 菜单出现原生 `复制视频地址` 等项，并在 `复制视频地址` 后注入 `保存视频`；不会注入 `保存 GIF 图片`。
 - 点击 `保存 GIF 图片` 后 X 菜单自动收起，页面底部居中显示带进度条的提示卡片：
   `正在解析…`（不定进度条）→ `正在下载视频… 42%`（真实下载百分比）→ `正在取色… 67%` → `正在生成 GIF… 74%` → 完成后隐藏进度条并显示结果；失败会显示原因。
-- 点击 `保存视频` 后走同一套解析/下载进度（`正在解析…` → `正在下载视频… 42%`），**下载完成直接保存 `<作者>_<推文ID>.mp4`**，不转码、不写剪贴板，也不受 GIF 的保存/复制开关影响；完成 toast 为 `已保存 <文件名>.mp4`，任务卡带 `data-job-type="video"`、`data-state="done"`，失败为 `保存失败：<原因>`。
+- 点击 `保存视频` 后走同一套解析/下载进度（`正在解析…` → `正在下载视频… 42%`），**下载完成直接保存 `<作者>_<推文ID>.mp4`**，不转码、不写剪贴板，也不受 GIF/图片的保存/复制开关影响；完成 toast 为 `已保存 <文件名>.mp4`，任务卡带 `data-job-type="video"`、`data-state="done"`，失败为 `保存失败：<原因>`。
+- 点击 `保存图片` 后自动收起菜单，按 `name=orig` 下载推文原图，任务卡依次显示 `正在下载图片…` → `正在处理图片…` → `已复制 <作者>_<推文ID>.<扩展名>`（默认）。默认**只写入剪贴板、不保存本地文件**，任务卡带 `data-job-type="image"`、`data-saved="skipped"`、`data-clipboard-formats="png+text"`。jpg/webp 会转成 PNG 写入原生 `image/png` 剪贴板；原生写入失败时回退 HTML data URL（`formats="html"`）。
+- 脚本菜单 → `切换保存图片文件`（默认关闭，独立于 GIF 保存开关，存 `GM_setValue('twgif.imageSave', { enabled })`）：开启后额外保存原图到浏览器下载目录，文件名 `<作者>_<推文ID>.<扩展名>`；`切换自动复制到剪贴板` 同时控制图片与 GIF 的复制。
 - **画质选择（v0.9.4）**：普通视频推文点 `保存视频` 后若解析出多个 `video/mp4` 变体，会弹出居中的画质面板：最高画质置顶并标记，每项显示 `分辨率 · 码率 · 预计约 X MB / 体积未知`（按 `bitrate × duration_millis` 估算，并非真实文件大小），支持点击遮罩/取消按钮/Esc 关闭；GIF 推文或只有单一变体时不弹窗直接下载。预取仍会提前下载最高画质，选择最高画质可命中缓存，选择其他档位则下载对应变体。
 - **默认视频画质（v0.9.5）**：脚本菜单 → `设置默认视频画质` 可选 `每次询问`（默认，弹窗）/ `最高画质` / `1080p` / `720p` / `480p` / `最低画质`，持久化到 `GM_setValue('twgif.videoQuality')`。设置固定档位后普通视频点 `保存视频` 不再弹窗，直接按默认档位下载；分辨率档选择「不高于该档的最高码率变体」（如选 720p 优先 720p，否则选更低档，若全部高于目标则退回最低码率）。
 - **视频卡片解析（v0.9.5）**：部分带外链卡片的视频推文（`tweet-result` 返回 `card.binding_values.unified_card`、`mediaDetails` 为空）现在会从 `unified_card.string_value` 的 `media_entities[*].video_info` 提取 `video/mp4` 变体，与普通视频一样参与画质选择、预取和保存，修复这类推文点 `保存视频` 提示 `这条推文没有视频/GIF`。
@@ -56,7 +59,17 @@
   - 最长秒数：默认 `10` s
   - 视频体积上限：默认 `80` MB
 
-## 自动复制到剪贴板（路线0）
+## 自动复制到剪贴板
+
+### 保存图片：原生 `image/png`
+
+图片任务下载完成后，脚本用一个 `ClipboardItem` 写入 `image/png` + `text/plain`（文件名）：
+
+- jpg/webp 等非 PNG 图片会先用 canvas 转成 PNG；成功后任务卡带 `data-clipboard-formats="png+text"`，微信、聊天软件和文档可直接粘贴静态图片。
+- 若 `navigator.clipboard.write` 不可用、被拒或转 PNG 失败，回退到 GIF 同款 HTML data URL 路线：`GM_setClipboard('<img src="data:image/...;base64,...">', 'html')`，任务卡带 `data-clipboard-formats="html"`。
+- PNG 转换只影响剪贴板内容；开启保存图片文件时下载的仍是原始图片字节（保留原格式与扩展名）。
+
+### GIF：路线0
 
 GIF 生成完成后，脚本用 `navigator.clipboard.write()` 一次写入两种格式的同一个 `ClipboardItem`（不依赖是否保存文件）：
 
@@ -83,10 +96,11 @@ GIF 生成完成后，脚本用 `navigator.clipboard.write()` 一次写入两种
 
 脚本不自己画菜单，而是找到当前可见的 `[role="menu"]` 里的原生 `[role="menuitem"]`，**克隆整个节点**后插到它后面：
 
+- **图片菜单**：锚点文字匹配 `复制图片地址` / `Copy image address`（兼容地址/链接写法）；只插入 `保存图片`（紧跟锚点之后；文案不识别时兜底第一个原生项）。
 - **GIF 菜单**：锚点文字匹配 `复制 GIF 地址` / `Copy GIF address`（兼容地址/链接写法）；插入顺序为 原生 → `保存 GIF 图片` → `保存视频`。
 - **普通视频菜单**：锚点文字匹配 `复制视频地址` / `Copy video address`；只插入 `保存视频`（紧跟锚点之后，位于 `复制当前时间的链接`、`发布视频` 之前）。
-- **兜底**：如果右键视频弹出的可见菜单里没有上述文案（X 改版/其他语言），克隆第一个原生 `menuitem` 并在其后注入 `保存视频`。
-- **同时适配新旧两代 X 菜单 UI**（`保存 GIF 图片` 与 `保存视频` 共用同一套克隆逻辑）：
+- **兜底**：如果右键视频弹出的可见菜单里没有上述文案（X 改版/其他语言），克隆第一个原生 `menuitem` 并在其后注入 `保存视频`；图片菜单同样兜底克隆第一个原生项。
+- **同时适配新旧两代 X 菜单 UI**（`保存图片`、`保存 GIF 图片` 与 `保存视频` 共用同一套克隆逻辑）：
 
   | | 旧版紧凑菜单 | 新版菜单（2026-12 真实 x.com） |
   |---|---|---|
@@ -121,13 +135,14 @@ GIF 生成完成后，脚本用 `navigator.clipboard.write()` 一次写入两种
 
 ## 工作原理
 
-1. `document` 捕获阶段监听 `contextmenu`：用 `document.elementsFromPoint` 找光标下的 `<video>`（视频上层常有暂停/遮罩按钮，不能只看 `e.target`）。
-2. 沿 `video` 的祖先由近到远收集候选推文：优先取包裹视频的 `a[href*="/status/"]`，再取各层祖先里的状态链接（引用推文卡片内即被引用推文自身的链接，不依赖操作栏 `[role="group"]`），最后回退解析 `location.pathname`。第一个候选作为主推文，其余保留为接口解析的回退候选。
-3. `MutationObserver` + 短延时重试扫描可见菜单：识别原生“复制 GIF 地址”/“复制视频地址”（中英文）并分别注入 `保存 GIF 图片` / `保存视频`；文案无法识别时兜底克隆第一个原生项注入 `保存视频`。DOM 观察只在右键菜单会话期间启用：菜单关闭（Escape / 点菜单外 / 滚动 / 点击注入项 / 菜单被移除）或 3 秒内未出现菜单即 `disconnect()`，不再在一次右键后永久每 60ms 扫描菜单。
+1. `document` 捕获阶段监听 `contextmenu`：用 `document.elementsFromPoint` 找光标下的 `<video>` 或推文媒体图片 `<img>`（`pbs.twimg.com/media/*`，排除头像/emoji；上层常有暂停/遮罩按钮，不能只看 `e.target`）。
+2. 沿媒体元素的祖先由近到远收集候选推文：优先取包裹媒体的 `a[href*="/status/"]`，再取各层祖先里的状态链接（引用推文卡片内即被引用推文自身的链接，不依赖操作栏 `[role="group"]`），最后回退解析 `location.pathname`。第一个候选作为主推文，其余保留为接口解析的回退候选。
+3. `MutationObserver` + 短延时重试扫描可见菜单：识别原生“复制图片地址”/“复制 GIF 地址”/“复制视频地址”（中英文）并分别注入 `保存图片` / `保存 GIF 图片` / `保存视频`；文案无法识别时兜底克隆第一个原生项注入 `保存视频`（图片菜单同样兜底）。DOM 观察只在右键菜单会话期间启用：菜单关闭（Escape / 点菜单外 / 滚动 / 点击注入项 / 菜单被移除）或 3 秒内未出现菜单即 `disconnect()`，不再在一次右键后永久每 60ms 扫描菜单。
 4. 点击注入项：先接管（pin）悬停预取，避免随菜单收起被取消；再收起 X 菜单（派发 `Escape`），优先在点击时重新读取 DOM 直链（`currentSrc/src/source`，X 的动画 GIF 就是 `https://video.twimg.com/tweet_video/<key>.mp4`；若 `src` 是 `blob:` 则从 `poster` 的 `/tweet_video_thumb/<key>` 推导），复用预取/缓存中的 mp4 下载（`GM_xmlhttpRequest`，带进度；未命中缓存才真正发请求）。直链不存在或下载失败时，回退到按候选 ID 由近到远请求 `cdn.syndication.twimg.com/tweet-result` 并挑最高码率的 `video/mp4` 变体，用命中候选的作者与 ID 命名文件。普通视频推文的 `<video>` 通常是 `blob:`（MSE），走 `tweet-result` 路径取最高码率 mp4；`保存视频` 任务拿到 mp4 后直接保存 `.mp4`，不再做下面的 GIF 逐帧转码/剪贴板步骤。
-5. 把 Blob 塞进隐藏的 `<video>`，按 `1/fps` 步进 `currentTime` 并等 `seeked`，`drawImage` 到 canvas；seek 采用流水线：当前帧取完像素就提前 seek 下一帧，把 seek 延迟藏在映射/LZW 编码期间，取色最后一帧后也会趁量化时预取编码首帧。
-6. 抽样 6 帧做中位切分量化（最多 256 色），每个色盒缓存通道跨度只在切分时重算；5bit/通道缓存最近色映射并内联进逐帧循环；逐帧 LZW 编码改为 `Int32Array` 哈希表 + `Uint8Array` 输出，输出带 Netscape 循环扩展的 `GIF89a`，触发下载。
-7. 任务调度：`activeJobs` 最多 2 个，其余进 `jobQueue`；任务带 `type: 'gif' | 'video'`，共用同一队列。每个任务独立 toast 卡；GIF 任务有独立隐藏 `<video>` / canvas / mapper，两个 GIF 任务同时存在时 `videoToGif` 每帧编码后用 `scheduler.yield()`（回退 MessageChannel）让出事件循环，避免一个任务的同步编码饿死另一个任务的 `seeked`；单任务不 yield。注入菜单项用右键时的 `ctx` 快照，菜单之间互不串推文。
+5. 图片任务直接从 `<img>` 读取 `pbs.twimg.com/media/*` 地址并把 `name` 改为 `orig` 下载原图（优先页面 `fetch`，失败回退 `GM_xmlhttpRequest` + `Referer`），不请求 `tweet-result`、不转码视频；按 Content-Type/URL `format` 决定保存扩展名，默认转 PNG 写剪贴板，开启保存图片开关时额外保存原始字节。
+6. 把 Blob 塞进隐藏的 `<video>`，按 `1/fps` 步进 `currentTime` 并等 `seeked`，`drawImage` 到 canvas；seek 采用流水线：当前帧取完像素就提前 seek 下一帧，把 seek 延迟藏在映射/LZW 编码期间，取色最后一帧后也会趁量化时预取编码首帧。
+7. 抽样 6 帧做中位切分量化（最多 256 色），每个色盒缓存通道跨度只在切分时重算；5bit/通道缓存最近色映射并内联进逐帧循环；逐帧 LZW 编码改为 `Int32Array` 哈希表 + `Uint8Array` 输出，输出带 Netscape 循环扩展的 `GIF89a`，触发下载。
+8. 任务调度：`activeJobs` 最多 2 个，其余进 `jobQueue`；任务带 `type: 'gif' | 'video' | 'image'`，共用同一队列。每个任务独立 toast 卡；GIF 任务有独立隐藏 `<video>` / canvas / mapper，两个 GIF 任务同时存在时 `videoToGif` 每帧编码后用 `scheduler.yield()`（回退 MessageChannel）让出事件循环，避免一个任务的同步编码饿死另一个任务的 `seeked`；单任务不 yield。注入菜单项用右键时的 `ctx` 快照，菜单之间互不串推文。
 
 ## 性能优化
 
@@ -175,7 +190,10 @@ GIF 生成完成后，脚本用 `navigator.clipboard.write()` 一次写入两种
 - 普通视频推文的 `<video>` 是 MSE `blob:`，需要请求 `tweet-result` 解析最高码率 mp4；GIF 推文的 `保存视频` 保存的是 X 源 `tweet_video/*.mp4`，分辨率通常较小。
 - GIF 体积随宽度/帧率/时长增长；10 秒 480px/12fps 约 3–8MB，发微信可降到 320px/8fps。
 - 只截取视频开头 `maxSeconds` 秒，暂不支持选择起始时间。
-- 自动复制到剪贴板是 HTML data URL 方案：剪贴板里是 `text/html`（内嵌 data URL 的 `<img>`）+ `text/plain`（文件名），不是 `image/gif` 也不是文件列表。微信 4.x 能解析 data URL 得到动图，记事本等能粘出文件名；其他不支持 data URL 的应用无法显示动图，只能靠本地程序写剪贴板。
+- 图片识别只覆盖 `pbs.twimg.com/media/*` 的推文图片；头像、emoji、外链网站图标不注入。同一推文多张图时只处理右键选中的那一张；保存文件名按 `<作者>_<推文ID>.<扩展名>`，连续保存多张可能由浏览器自动改名。
+- 保存图片默认剪贴板是 `image/png` + `text/plain`（文件名）；jpg/webp 转 PNG 会增加转换时的内存和剪贴板体积，但开启保存图片文件时下载的仍是原始格式字节。原生剪贴板不可用/被拒时回退 GIF 同款 HTML data URL（`data-clipboard-formats="html"`），此时兼容性取决于粘贴软件是否解析 data URL。
+- GIF 自动复制到剪贴板仍是 HTML data URL 方案：剪贴板里是 `text/html`（内嵌 data URL 的 `<img>`）+ `text/plain`（文件名），不是 `image/gif` 也不是文件列表。微信 4.x 能解析 data URL 得到动图，记事本等能粘出文件名；其他不支持 data URL 的应用无法显示动图，只能靠本地程序写剪贴板。
+- `切换自动复制到剪贴板` 同时作用于 GIF 和图片；`切换保存 GIF 文件` 与 `切换保存图片文件` 是两个独立开关，默认都关闭。
 - 双格式写入依赖 `navigator.clipboard.write`；生成完成时若标签页失焦被浏览器拒绝，会回退成只写 HTML（没有纯文本），微信仍可粘贴动图。
 - X 大幅改版菜单 DOM（不再用 `role="menu"` / `role="menuitem"` / “复制 GIF 地址”“复制视频地址”字样）时需要调整 `enhanceMenus`；普通视频菜单有“第一个原生项”兜底，GIF 菜单没有文案锚点则不会注入 GIF 项。
 - 并发最多 2 个任务，每个视频仍受 `maxMB` 上限约束，峰值内存约为单任务的 2 倍（mp4 buffer + Blob + 帧缓冲）；两个任务同时编码会互相抢 CPU，单任务完成时间变长。
@@ -290,7 +308,7 @@ node dev/render-frames.cjs
 #    → dev/frame0.png、dev/frame-mid.png
 ```
 
-`dev/gif-info.cjs` 是独立的极简 GIF 解析器，用来回读帧数、延迟、调色板和像素；`dev/harness.html` 是本地模拟页（记录 `window.__gmUrls` 供验证直链路径）；`dev/inspect-x.cjs` 用于诊断 x.com 当前 DOM 结构。
+`dev/gif-info.cjs` 是独立的极简 GIF 解析器，用来回读帧数、延迟、调色板和像素；`dev/harness.html` 是本地模拟页（包含 GIF/视频/图片夹具，记录 `window.__gmUrls` 供验证直链路径）；`dev/inspect-x.cjs` 用于诊断 x.com 当前 DOM 结构。
 
 ## License
 
