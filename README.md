@@ -2,7 +2,7 @@
 
 在 X（x.com / twitter.com）里右键推文中的图片/GIF/视频，菜单里会多出 **保存图片**、**保存 GIF 图片**（GIF 推文）和 **保存视频**：图片默认把原图以原生 `image/png` + 文件名写入剪贴板（不下载文件）；GIF 在浏览器内转成真正的 `.gif`，默认直接写入剪贴板（不下载文件）；视频把原始 `.mp4` 直接下载到本地。
 
-单文件、零外部依赖：GIF 编码器（中位切分调色板 + LZW）内联在脚本里，不需要 ffmpeg、不需要 ffmpeg.wasm、不需要本地服务。
+分发产物是单文件、运行时零外部依赖：GIF 编码器（中位切分调色板 + LZW）内联在脚本里，不需要 ffmpeg、不需要 ffmpeg.wasm、不需要本地服务。源码按模块拆分在 `src/`，由 `npm run build` 合并生成根目录的 `twgif.user.js`（见下节「源码结构与构建」）。
 
 采用 [MIT License](LICENSE)（Copyright © 2026 yearzen1）。
 
@@ -20,8 +20,45 @@
 - 源码仓库：<https://github.com/yearzen1/twgif>，raw 地址：
   `https://raw.githubusercontent.com/yearzen1/twgif/main/twgif.user.js`
 - Greasy Fork 脚本通过「从 URL 导入」绑定上述 raw 地址，同步方式为自动；仓库已配置 GitHub Webhook（push 事件），push 后 Greasy Fork 立即同步，并自动转为 Webhook 同步方式。
-- 发版流程：修改 `twgif.user.js` 并把 `// @version` 调高（如 `0.9.1` → `0.9.2`）→ 提交并 `git push` → Greasy Fork 拉取新版本 → 用户端脚本管理器检测到更高版本后自动更新。
+- `twgif.user.js` 是**构建产物**，不要直接手改；修改 `src/` 里的源码后运行 `npm run build`，把 `src/` 和重新生成的 `twgif.user.js` 一起提交。
+- 发版流程：在 `src/meta.txt` 里把 `// @version` 调高（如 `0.9.1` → `0.9.2`）→ `npm run build` → 提交 `src/` 与 `twgif.user.js` 并 `git push` → Greasy Fork 拉取新版本 → 用户端脚本管理器检测到更高版本后自动更新。
 - 只改代码不升 `@version` 时，Greasy Fork 会同步代码，但脚本管理器不会提示用户更新。
+
+### 源码结构与构建（维护者）
+
+`src/` 按职责拆分，构建时由 esbuild 打包成单个 IIFE 并拼上 `src/meta.txt` 的脚本头：
+
+| 路径 | 职责 |
+|---|---|
+| `src/meta.txt` | `==UserScript==` 头、许可证注释，`@version` 唯一来源 |
+| `src/main.js` | 入口：注册任务执行器与设置菜单、挂载菜单监听、暴露 `window.__twgif` 测试钩子 |
+| `src/config.js` | GIF 参数、保存/复制开关、默认视频画质与持久化读写 |
+| `src/settings-menu.js` | 脚本管理器里的 5 个设置菜单项 |
+| `src/core/gif-encoder.js` | 中位切分量化、最近色映射、LZW、`GifWriter`（纯算法） |
+| `src/core/async.js` | `sleep`、媒体事件等待、`seekTo`、`yieldToUI` |
+| `src/api/tweet-media.js` | `tweet-result` 签名与解析、变体排序/画质估算、解析缓存、DOM 视频直链 |
+| `src/net/gm.js` | `GM_xmlhttpRequest` 封装（普通请求与可中止底层请求） |
+| `src/net/download-cache.js` | 下载缓存、页面 fetch 优先、403 重试、超限提前中止、图片下载 |
+| `src/net/prefetch.js` | 右键预解析、悬停预下载、点击接管与取消 |
+| `src/media/tweet-target.js` | 推文/作者/引用推文定位 |
+| `src/media/image-source.js` | 推文图片识别、原图直链与 MIME 处理 |
+| `src/media/video-frames.js` | 视频逐帧取样并编码为 GIF |
+| `src/output/save.js` | 串行触发文件下载 |
+| `src/output/clipboard.js` | 剪贴板路线0（GIF 双格式）与图片原生 PNG 写入 |
+| `src/ui/theme.js` | 菜单配色探测结果与明暗判断 |
+| `src/ui/toast.js` | 底部进度卡与通知卡 |
+| `src/ui/quality-picker.js` | 视频画质选择面板 |
+| `src/ui/menu.js` | 右键菜单注入、新旧菜单 UI 适配、hover 探测、菜单观察器与事件监听 |
+| `src/jobs/queue.js` | 任务队列、并发上限、失败收尾与调度 |
+| `src/jobs/video-job.js` | 画质选择、视频下载、变体回退与重新解析、保存 mp4 |
+| `src/jobs/gif-job.js` | GIF 任务：取源视频 → 转 GIF → 保存/复制 |
+| `src/jobs/image-job.js` | 图片任务：下载原图 → 保存/复制 |
+
+```powershell
+npm install        # 仅首次：安装构建期依赖 esbuild（运行时仍零依赖）
+npm run build      # 生成根目录 twgif.user.js
+npm run check      # 构建并做 node --check 语法检查
+```
 
 ## 使用
 
@@ -210,8 +247,8 @@ GIF 生成完成后，脚本用 `navigator.clipboard.write()` 一次写入两种
 `dev/` 下是验证脚本，需要 Node 22+、Edge 浏览器、`playwright-core`，并通过代理访问 X（默认 `http://127.0.0.1:10808`，可用环境变量 `TWGIF_TEST_PROXY` 覆盖）。
 
 ```powershell
-# 1. 语法检查
-node --check twgif.user.js
+# 1. 构建 + 语法检查（dev 测试读取根目录的构建产物，改过 src/ 后必须先构建）
+npm run check
 
 # 2. 准备 playwright-core（装到临时目录或 dev/node_modules）
 $env:NODE_PATH = "C:\path\to\node_modules"
@@ -308,7 +345,7 @@ node dev/render-frames.cjs
 #    → dev/frame0.png、dev/frame-mid.png
 ```
 
-`dev/gif-info.cjs` 是独立的极简 GIF 解析器，用来回读帧数、延迟、调色板和像素；`dev/harness.html` 是本地模拟页（包含 GIF/视频/图片夹具，记录 `window.__gmUrls` 供验证直链路径）；`dev/inspect-x.cjs` 用于诊断 x.com 当前 DOM 结构。
+`dev/gif-info.cjs` 是独立的极简 GIF 解析器，用来回读帧数、延迟、调色板和像素；`dev/harness.html` 是本地模拟页（包含 GIF/视频/图片夹具，记录 `window.__gmUrls` 供验证直链路径）；`dev/inspect-x.cjs` 用于诊断 x.com 当前 DOM 结构。所有 dev 测试都加载根目录的 `twgif.user.js`，因此改完 `src/` 要先 `npm run build` 再跑测试。
 
 ## License
 
