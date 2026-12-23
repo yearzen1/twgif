@@ -1,9 +1,11 @@
 // 视频解析/保存：画质选择、源 mp4 下载、变体回退与重新解析
 import { resolveMediaCached, resolveMediaFresh, pickVariantByPreference } from '../api/tweet-media.js';
 import { cleanAuthor } from '../media/tweet-target.js';
-import { getCfg, getVideoQualityPref } from '../config.js';
+import { getVideoQualityPref } from '../config.js';
 import { ctxLiveVideoURL } from '../net/prefetch.js';
-import { startDownloadEntry, subscribeDownload, isSizeLimitError, isRetryableDownloadError } from '../net/download-cache.js';
+import { startDownloadEntry, subscribeDownload, abortRunningDownload, isSizeLimitError, isRetryableDownloadError } from '../net/download-cache.js';
+import { canDirectDownload, isDirectDownloadUnavailable, directDownload } from '../net/direct-download.js';
+import { sleep } from '../core/async.js';
 import { toast, hideNotice } from '../ui/toast.js';
 import { showQualityPicker } from '../ui/quality-picker.js';
 import { saveBlob } from '../output/save.js';
@@ -82,9 +84,12 @@ export async function startVideoSave(ctx) {
   enqueueVideoJob(jobCtx);
 }
 
-async function downloadVideo(card, url) {
+async function downloadVideo(card, url, opts) {
   card.set('正在下载视频…', 0);
-  const entry = startDownloadEntry(url, { pinned: true });
+  const entry = startDownloadEntry(url, {
+    pinned: true,
+    ignoreSizeLimit: !!(opts && opts.ignoreSizeLimit),
+  });
   entry.pinned = true;
   const unsub = subscribeDownload(entry, (loaded, total) => {
     if (total > 0) card.set('正在下载视频…', loaded / total * 100);
@@ -97,8 +102,97 @@ async function downloadVideo(card, url) {
   }
 }
 
+function bindDirectProgress(card) {
+  return (loaded, total) => {
+    if (total > 0) card.set('正在下载视频…', loaded / total * 100);
+    else card.set('正在下载视频…', 'indeterminate');
+  };
+}
+
+async function directDownloadAttempt(url, filename, card, headers) {
+  card.set('正在下载视频…', 0);
+  await directDownload(url, filename, {
+    headers,
+    onProgress: bindDirectProgress(card),
+  });
+}
+
+// GM_download 一次下载：先带 Referer，失败后 350ms 去头重试一次（与 403 重试策略一致）
+async function directDownloadWithRetry(url, filename, card) {
+  try {
+    await directDownloadAttempt(url, filename, card, { Referer: 'https://x.com/' });
+    return;
+  } catch (err) {
+    if (isDirectDownloadUnavailable(err)) throw err;
+  }
+  await sleep(350);
+  await directDownloadAttempt(url, filename, card, null);
+}
+
+// 保存视频主路径：解析出直链/变体后交给 GM_download 直接写盘，不经过内存、不受 maxMB 限制
+async function saveVideoDirect(ctx, card) {
+  let target = { id: String(ctx.id), author: cleanAuthor(ctx.author) };
+  const tryUrl = async url => {
+    const filename = target.author + '_' + target.id + '.mp4';
+    // 取消同 URL 的悬停预取/内存下载，避免和直链落盘并发重复拉取
+    abortRunningDownload(url);
+    await directDownloadWithRetry(url, filename, card);
+    return filename;
+  };
+  let lastErr = null;
+
+  const direct = ctxLiveVideoURL(ctx);
+  if (direct) {
+    try {
+      return await tryUrl(direct);
+    } catch (err) {
+      if (isDirectDownloadUnavailable(err)) throw err;
+      lastErr = err;
+      console.warn('[twgif] 直链保存失败，回退接口解析', err);
+    }
+  }
+
+  card.set('正在解析…', 'indeterminate');
+  const resolved = await resolveVideoCandidates(ctx);
+  const info = resolved.info;
+  const candidate = resolved.candidate;
+  target = { id: String(candidate.id), author: cleanAuthor(candidate.author) };
+
+  const variants = (info.variants && info.variants.length)
+    ? info.variants.slice()
+    : [info.url];
+  for (let i = 0; i < variants.length; i++) {
+    try {
+      return await tryUrl(variants[i]);
+    } catch (err) {
+      if (isDirectDownloadUnavailable(err)) throw err;
+      lastErr = err;
+    }
+  }
+
+  // URL 过期或全部变体失败：重新解析一次拿新地址，跳过已试过的 URL
+  try {
+    const tried = new Set(variants);
+    const fresh = await resolveMediaFresh(candidate.id);
+    const freshVariants = ((fresh.variants && fresh.variants.length) ? fresh.variants : [fresh.url])
+      .filter(u => !tried.has(u));
+    for (let i = 0; i < freshVariants.length; i++) {
+      try {
+        return await tryUrl(freshVariants[i]);
+      } catch (err) {
+        if (isDirectDownloadUnavailable(err)) throw err;
+        lastErr = err;
+      }
+    }
+  } catch (err) {
+    if (isDirectDownloadUnavailable(err)) throw err;
+    if (!lastErr) lastErr = err;
+  }
+  throw lastErr || new Error('这条推文没有视频/GIF');
+}
+
 // 取得源视频字节：DOM 直链优先，失败回退 tweet-result；403 重试、过期 URL 重新解析
-export async function acquireVideoBuffer(ctx, card) {
+export async function acquireVideoBuffer(ctx, card, opts) {
   let videoBuffer = null;
   let target = { id: ctx.id, author: cleanAuthor(ctx.author) };
   let lastDlErr = null;
@@ -108,7 +202,7 @@ export async function acquireVideoBuffer(ctx, card) {
   if (liveVideoURL) {
     // 有 DOM 直链时直接下载，复用悬停时已经预取/已完成的下载；省掉 tweet-result 接口
     try {
-      videoBuffer = await downloadVideo(card, liveVideoURL);
+      videoBuffer = await downloadVideo(card, liveVideoURL, opts);
     } catch (err) {
       if (isSizeLimitError(err)) throw err;
       console.warn('[twgif] 直链下载失败，回退接口解析', err);
@@ -127,7 +221,7 @@ export async function acquireVideoBuffer(ctx, card) {
       : [mediaInfo.url];
     for (let i = 0; i < variants.length && !videoBuffer; i++) {
       try {
-        videoBuffer = await downloadVideo(card, variants[i]);
+        videoBuffer = await downloadVideo(card, variants[i], opts);
       } catch (err) {
         lastDlErr = err;
         if (isSizeLimitError(err)) throw err;
@@ -143,7 +237,7 @@ export async function acquireVideoBuffer(ctx, card) {
           .filter(u => !tried.has(u));
         for (let i = 0; i < freshVariants.length && !videoBuffer; i++) {
           try {
-            videoBuffer = await downloadVideo(card, freshVariants[i]);
+            videoBuffer = await downloadVideo(card, freshVariants[i], opts);
           } catch (err) {
             lastDlErr = err;
             if (isSizeLimitError(err)) throw err;
@@ -161,21 +255,37 @@ export async function acquireVideoBuffer(ctx, card) {
   return { videoBuffer, target };
 }
 
-// 保存视频：直接下载源 mp4，不转码、不写剪贴板（不受 GIF 保存/复制开关影响）
-export async function runVideoJobTask(job) {
-  const { ctx, card } = job;
-  const { videoBuffer, target } = await acquireVideoBuffer(ctx, card);
-  const videoBlob = new Blob([videoBuffer], { type: 'video/mp4' });
-  const cfg = getCfg();
-  if (videoBlob.size > cfg.maxMB * 1024 * 1024) {
-    throw new Error('视频超过 ' + cfg.maxMB + 'MB 限制');
-  }
-  const filename = target.author + '_' + target.id + '.mp4';
-  await saveBlob(videoBlob, filename);
+function markVideoSaved(card, filename) {
   card.el.setAttribute('data-saved', 'saved');
   card.el.setAttribute('data-clipboard', 'off');
   card.el.setAttribute('data-clipboard-formats', 'none');
   card.set('已保存 ' + filename, null);
   card.el.setAttribute('data-state', 'done');
   card.hideAfter(3000, true);
+}
+
+// 保存视频：直接下载源 mp4，不转码、不写剪贴板（不受 GIF 保存/复制开关影响）
+// 优先 GM_download 流式落盘（无体积上限）；管理器不支持时回退内存下载（同样不限体积）
+export async function runVideoJobTask(job) {
+  const { ctx, card } = job;
+  if (canDirectDownload()) {
+    try {
+      const filename = await saveVideoDirect(ctx, card);
+      markVideoSaved(card, filename);
+      return;
+    } catch (err) {
+      if (!isDirectDownloadUnavailable(err)) {
+        // 直链落盘失败（如 403/网络）：回退内存下载再试一次
+        console.warn('[twgif] 直链落盘失败，回退内存下载', err);
+      } else {
+        console.warn('[twgif] GM_download 不可用，回退内存下载', err);
+      }
+    }
+  }
+
+  const { videoBuffer, target } = await acquireVideoBuffer(ctx, card, { ignoreSizeLimit: true });
+  const videoBlob = new Blob([videoBuffer], { type: 'video/mp4' });
+  const filename = target.author + '_' + target.id + '.mp4';
+  await saveBlob(videoBlob, filename);
+  markVideoSaved(card, filename);
 }

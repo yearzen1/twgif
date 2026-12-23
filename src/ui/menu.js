@@ -189,6 +189,8 @@ function makeMenuItem(anchorItem, ctx, opts) {
   };
   const onHover = () => {
     highlight();
+    // 保存视频走 GM_download 直接落盘，不预取到内存；仅 GIF 任务需要悬停预下载
+    if (kind === 'video') return;
     try { prefetchForCtx(ctx); } catch (err) { /* ignore */ }
   };
   item.addEventListener('mouseenter', onHover);

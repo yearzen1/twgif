@@ -8,6 +8,7 @@
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @grant        GM_xmlhttpRequest
+// @grant        GM_download
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
@@ -606,7 +607,9 @@
   var DOWNLOAD_RETRY_DELAY_MS = 350;
   var downloadEntries = /* @__PURE__ */ new Map();
   function sizeLimitError() {
-    return new Error("视频超过 " + getCfg().maxMB + "MB 限制");
+    const err = new Error("GIF 转码视频超过 " + getCfg().maxMB + "MB 限制");
+    err.code = "SIZE_LIMIT";
+    return err;
   }
   function makeVideoDownloadError(status) {
     const err = new Error("视频下载失败 " + status);
@@ -618,10 +621,13 @@
     return st === 403 || st === 429 || st >= 500;
   }
   function isSizeLimitError(err) {
-    return !!(err && /^视频超过 /.test(String(err.message || "")));
+    return !!(err && (err.code === "SIZE_LIMIT" || /^(?:GIF 转码)?视频超过 /.test(String(err.message || ""))));
   }
-  function exceedsSizeLimit(loaded, total) {
-    const maxBytes = getCfg().maxMB * 1024 * 1024;
+  function limitBytesFor(entry) {
+    return entry && entry.ignoreSizeLimit ? Infinity : getCfg().maxMB * 1024 * 1024;
+  }
+  function exceedsSizeLimit(loaded, total, entry) {
+    const maxBytes = limitBytesFor(entry);
     return total > 0 && total > maxBytes || loaded > maxBytes;
   }
   function gmDownloadAttempt(url, headers, onProgress, setAbort, entry) {
@@ -634,7 +640,7 @@
         if (!e || entry && entry.aborted) return;
         const loaded = Number(e.loaded) || 0;
         const total = Number(e.total) || 0;
-        if (exceedsSizeLimit(loaded, total)) {
+        if (exceedsSizeLimit(loaded, total, entry)) {
           if (req) req.abort(sizeLimitError());
           return;
         }
@@ -651,7 +657,7 @@
       const buf = res.response;
       if (!buf) throw new Error("视频响应为空");
       const byteLength = buf.byteLength || 0;
-      if (byteLength > getCfg().maxMB * 1024 * 1024) throw sizeLimitError();
+      if (byteLength > limitBytesFor(entry)) throw sizeLimitError();
       return buf;
     });
   }
@@ -665,7 +671,7 @@
       return false;
     }
   }
-  async function pageFetchAttempt(url, onProgress, setAbort) {
+  async function pageFetchAttempt(url, onProgress, setAbort, entry) {
     const fetchFn = typeof window.__twgifPageFetch === "function" ? window.__twgifPageFetch : typeof unsafeWindow !== "undefined" && unsafeWindow.fetch ? unsafeWindow.fetch.bind(unsafeWindow) : window.fetch.bind(window);
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     setAbort(() => {
@@ -686,7 +692,7 @@
     if (!res || !res.ok) throw makeVideoDownloadError(res ? res.status : 0);
     const lenHeader = res.headers && res.headers.get ? res.headers.get("content-length") : null;
     const total = lenHeader ? Number(lenHeader) : 0;
-    if (exceedsSizeLimit(0, total)) throw sizeLimitError();
+    if (exceedsSizeLimit(0, total, entry)) throw sizeLimitError();
     if (res.body && typeof res.body.getReader === "function") {
       const reader = res.body.getReader();
       const chunks = [];
@@ -702,7 +708,7 @@
         const value = part.value;
         if (!value) continue;
         loaded += value.byteLength;
-        if (exceedsSizeLimit(loaded, total)) {
+        if (exceedsSizeLimit(loaded, total, entry)) {
           try {
             await reader.cancel();
           } catch (e) {
@@ -718,7 +724,7 @@
         out.set(c, off);
         off += c.byteLength;
       }
-      if (loaded > getCfg().maxMB * 1024 * 1024) throw sizeLimitError();
+      if (loaded > limitBytesFor(entry)) throw sizeLimitError();
       return out.buffer;
     }
     let buf;
@@ -727,7 +733,7 @@
     } catch (err) {
       throw new Error("页面下载失败");
     }
-    if (buf.byteLength > getCfg().maxMB * 1024 * 1024) throw sizeLimitError();
+    if (buf.byteLength > limitBytesFor(entry)) throw sizeLimitError();
     onProgress(buf.byteLength, buf.byteLength);
     return buf;
   }
@@ -861,6 +867,10 @@
     } catch (e) {
     }
   }
+  function abortRunningDownload(url) {
+    const entry = downloadEntries.get(url);
+    if (entry && entry.status === "running") abortDownloadEntry(entry);
+  }
   function runDownloadEntry(entry) {
     const notify = () => {
       const total = entry.total || 0;
@@ -888,7 +898,7 @@
         const pageFetchable = canUsePageFetch() && /^https:\/\/video(?:-s)?\.twimg\.com\//i.test(entry.url || "");
         if (pageFetchable) {
           try {
-            buf = await pageFetchAttempt(entry.url, onProgress, setAbort);
+            buf = await pageFetchAttempt(entry.url, onProgress, setAbort, entry);
           } catch (err) {
             if (entry.aborted) throw new Error("已取消");
             if (isSizeLimitError(err)) throw err;
@@ -920,7 +930,7 @@
         if (!buf) throw firstErr || pageErr || new Error("视频响应为空");
         if (entry.aborted) throw new Error("已取消");
         const size = buf.byteLength || 0;
-        if (size > getCfg().maxMB * 1024 * 1024) throw sizeLimitError();
+        if (size > limitBytesFor(entry)) throw sizeLimitError();
         entry.status = "done";
         entry.bytes = buf;
         entry.loaded = size;
@@ -943,11 +953,15 @@
   }
   function startDownloadEntry(url, opts) {
     pruneDownloadCache();
+    const ignoreSizeLimit = !!(opts && opts.ignoreSizeLimit);
     const existing = downloadEntries.get(url);
     if (existing && (existing.status === "running" || existing.status === "done")) {
-      return existing;
+      if (existing.status === "done" || !!existing.ignoreSizeLimit === ignoreSizeLimit) {
+        return existing;
+      }
+      abortDownloadEntry(existing);
     }
-    if (existing) evictDownloadEntry(existing);
+    if (existing && existing.status !== "running") evictDownloadEntry(existing);
     const entry = {
       url,
       status: "running",
@@ -956,6 +970,7 @@
       bytes: null,
       listeners: /* @__PURE__ */ new Set(),
       pinned: !!(opts && opts.pinned),
+      ignoreSizeLimit,
       abortCurrent: null,
       aborted: false,
       error: null,
@@ -1683,6 +1698,72 @@
     return jobQueue.length;
   }
 
+  // src/net/direct-download.js
+  function canDirectDownload() {
+    return typeof GM_download === "function";
+  }
+  function isDirectDownloadUnavailable(err) {
+    const code = String(err && err.code || "");
+    return code === "not_enabled" || code === "not_whitelisted" || code === "not_permitted" || code === "not_supported";
+  }
+  function makeDirectDownloadError(info) {
+    const code = String(info && info.error || "not_succeeded");
+    const status = Number(info && info.status) || 0;
+    const err = new Error("视频下载失败" + (status ? " " + status : ""));
+    err.code = code;
+    err.status = status;
+    if (info && info.details) err.details = String(info.details);
+    return err;
+  }
+  function directDownload(url, filename, opts) {
+    const options = opts || {};
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const finishResolve = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      const finishReject = (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+      const req = {
+        url,
+        name: filename,
+        saveAs: false,
+        onprogress: (e) => {
+          if (settled || !options.onProgress) return;
+          const loaded = Number(e && e.loaded) || 0;
+          const total = Number(e && e.total) || 0;
+          try {
+            options.onProgress(loaded, total);
+          } catch (err) {
+          }
+        },
+        onload: finishResolve,
+        onerror: (info) => finishReject(makeDirectDownloadError(info)),
+        ontimeout: () => finishReject(new Error("视频下载超时")),
+        onabort: () => finishReject(new Error("已取消"))
+      };
+      if (options.headers) req.headers = options.headers;
+      try {
+        const handle = GM_download(req);
+        if (handle && typeof handle.then === "function") {
+          handle.then(finishResolve, (err) => {
+            const wrapped = err instanceof Error ? err : new Error(String(err));
+            finishReject(wrapped);
+          });
+        }
+      } catch (err) {
+        const wrapped = err instanceof Error ? err : new Error(String(err));
+        if (!wrapped.code) wrapped.code = "not_supported";
+        finishReject(wrapped);
+      }
+    });
+  }
+
   // src/ui/quality-picker.js
   function showQualityPicker(variants) {
     return new Promise((resolve) => {
@@ -1906,9 +1987,12 @@
     });
     enqueueVideoJob(jobCtx);
   }
-  async function downloadVideo(card, url) {
+  async function downloadVideo(card, url, opts) {
     card.set("正在下载视频…", 0);
-    const entry = startDownloadEntry(url, { pinned: true });
+    const entry = startDownloadEntry(url, {
+      pinned: true,
+      ignoreSizeLimit: !!(opts && opts.ignoreSizeLimit)
+    });
     entry.pinned = true;
     const unsub = subscribeDownload(entry, (loaded, total) => {
       if (total > 0) card.set("正在下载视频…", loaded / total * 100);
@@ -1920,14 +2004,88 @@
       unsub();
     }
   }
-  async function acquireVideoBuffer(ctx, card) {
+  function bindDirectProgress(card) {
+    return (loaded, total) => {
+      if (total > 0) card.set("正在下载视频…", loaded / total * 100);
+      else card.set("正在下载视频…", "indeterminate");
+    };
+  }
+  async function directDownloadAttempt(url, filename, card, headers) {
+    card.set("正在下载视频…", 0);
+    await directDownload(url, filename, {
+      headers,
+      onProgress: bindDirectProgress(card)
+    });
+  }
+  async function directDownloadWithRetry(url, filename, card) {
+    try {
+      await directDownloadAttempt(url, filename, card, { Referer: "https://x.com/" });
+      return;
+    } catch (err) {
+      if (isDirectDownloadUnavailable(err)) throw err;
+    }
+    await sleep(350);
+    await directDownloadAttempt(url, filename, card, null);
+  }
+  async function saveVideoDirect(ctx, card) {
+    let target = { id: String(ctx.id), author: cleanAuthor(ctx.author) };
+    const tryUrl = async (url) => {
+      const filename = target.author + "_" + target.id + ".mp4";
+      abortRunningDownload(url);
+      await directDownloadWithRetry(url, filename, card);
+      return filename;
+    };
+    let lastErr = null;
+    const direct = ctxLiveVideoURL(ctx);
+    if (direct) {
+      try {
+        return await tryUrl(direct);
+      } catch (err) {
+        if (isDirectDownloadUnavailable(err)) throw err;
+        lastErr = err;
+        console.warn("[twgif] 直链保存失败，回退接口解析", err);
+      }
+    }
+    card.set("正在解析…", "indeterminate");
+    const resolved = await resolveVideoCandidates(ctx);
+    const info = resolved.info;
+    const candidate = resolved.candidate;
+    target = { id: String(candidate.id), author: cleanAuthor(candidate.author) };
+    const variants = info.variants && info.variants.length ? info.variants.slice() : [info.url];
+    for (let i = 0; i < variants.length; i++) {
+      try {
+        return await tryUrl(variants[i]);
+      } catch (err) {
+        if (isDirectDownloadUnavailable(err)) throw err;
+        lastErr = err;
+      }
+    }
+    try {
+      const tried = new Set(variants);
+      const fresh = await resolveMediaFresh(candidate.id);
+      const freshVariants = (fresh.variants && fresh.variants.length ? fresh.variants : [fresh.url]).filter((u) => !tried.has(u));
+      for (let i = 0; i < freshVariants.length; i++) {
+        try {
+          return await tryUrl(freshVariants[i]);
+        } catch (err) {
+          if (isDirectDownloadUnavailable(err)) throw err;
+          lastErr = err;
+        }
+      }
+    } catch (err) {
+      if (isDirectDownloadUnavailable(err)) throw err;
+      if (!lastErr) lastErr = err;
+    }
+    throw lastErr || new Error("这条推文没有视频/GIF");
+  }
+  async function acquireVideoBuffer(ctx, card, opts) {
     let videoBuffer = null;
     let target = { id: ctx.id, author: cleanAuthor(ctx.author) };
     let lastDlErr = null;
     const liveVideoURL = ctxLiveVideoURL(ctx);
     if (liveVideoURL) {
       try {
-        videoBuffer = await downloadVideo(card, liveVideoURL);
+        videoBuffer = await downloadVideo(card, liveVideoURL, opts);
       } catch (err) {
         if (isSizeLimitError(err)) throw err;
         console.warn("[twgif] 直链下载失败，回退接口解析", err);
@@ -1942,7 +2100,7 @@
       const variants = mediaInfo.variants && mediaInfo.variants.length ? mediaInfo.variants.slice() : [mediaInfo.url];
       for (let i = 0; i < variants.length && !videoBuffer; i++) {
         try {
-          videoBuffer = await downloadVideo(card, variants[i]);
+          videoBuffer = await downloadVideo(card, variants[i], opts);
         } catch (err) {
           lastDlErr = err;
           if (isSizeLimitError(err)) throw err;
@@ -1956,7 +2114,7 @@
           const freshVariants = (fresh.variants && fresh.variants.length ? fresh.variants : [fresh.url]).filter((u) => !tried.has(u));
           for (let i = 0; i < freshVariants.length && !videoBuffer; i++) {
             try {
-              videoBuffer = await downloadVideo(card, freshVariants[i]);
+              videoBuffer = await downloadVideo(card, freshVariants[i], opts);
             } catch (err) {
               lastDlErr = err;
               if (isSizeLimitError(err)) throw err;
@@ -1972,22 +2130,34 @@
     }
     return { videoBuffer, target };
   }
-  async function runVideoJobTask(job) {
-    const { ctx, card } = job;
-    const { videoBuffer, target } = await acquireVideoBuffer(ctx, card);
-    const videoBlob = new Blob([videoBuffer], { type: "video/mp4" });
-    const cfg2 = getCfg();
-    if (videoBlob.size > cfg2.maxMB * 1024 * 1024) {
-      throw new Error("视频超过 " + cfg2.maxMB + "MB 限制");
-    }
-    const filename = target.author + "_" + target.id + ".mp4";
-    await saveBlob(videoBlob, filename);
+  function markVideoSaved(card, filename) {
     card.el.setAttribute("data-saved", "saved");
     card.el.setAttribute("data-clipboard", "off");
     card.el.setAttribute("data-clipboard-formats", "none");
     card.set("已保存 " + filename, null);
     card.el.setAttribute("data-state", "done");
     card.hideAfter(3e3, true);
+  }
+  async function runVideoJobTask(job) {
+    const { ctx, card } = job;
+    if (canDirectDownload()) {
+      try {
+        const filename2 = await saveVideoDirect(ctx, card);
+        markVideoSaved(card, filename2);
+        return;
+      } catch (err) {
+        if (!isDirectDownloadUnavailable(err)) {
+          console.warn("[twgif] 直链落盘失败，回退内存下载", err);
+        } else {
+          console.warn("[twgif] GM_download 不可用，回退内存下载", err);
+        }
+      }
+    }
+    const { videoBuffer, target } = await acquireVideoBuffer(ctx, card, { ignoreSizeLimit: true });
+    const videoBlob = new Blob([videoBuffer], { type: "video/mp4" });
+    const filename = target.author + "_" + target.id + ".mp4";
+    await saveBlob(videoBlob, filename);
+    markVideoSaved(card, filename);
   }
 
   // src/ui/menu.js
@@ -2162,6 +2332,7 @@
     };
     const onHover = () => {
       highlight();
+      if (kind === "video") return;
       try {
         prefetchForCtx(ctx);
       } catch (err) {
@@ -2391,11 +2562,8 @@
     let objectURL = null;
     try {
       const { videoBuffer, target } = await acquireVideoBuffer(ctx, card);
-      const cfg2 = getCfg();
       const videoBlob = new Blob([videoBuffer], { type: "video/mp4" });
-      if (videoBlob.size > cfg2.maxMB * 1024 * 1024) {
-        throw new Error("视频超过 " + cfg2.maxMB + "MB 限制");
-      }
+      if (videoBlob.size > getCfg().maxMB * 1024 * 1024) throw sizeLimitError();
       objectURL = URL.createObjectURL(videoBlob);
       const gif = await videoToGif(objectURL, (stage, done, total) => {
         if (stage === "palette") {
@@ -2520,7 +2688,7 @@
       if (!f || f < 2) return;
       const s = parseFloat(prompt("最长截取秒数", String(cur.maxSeconds)));
       if (!s || s <= 0) return;
-      const m = parseFloat(prompt("视频体积上限（MB）", String(cur.maxMB)));
+      const m = parseFloat(prompt("GIF 转码视频体积上限（MB，仅影响生成 GIF，保存视频不受此限制）", String(cur.maxMB)));
       if (!m || m <= 0) return;
       const next = {
         width: Math.min(1080, w),
@@ -2530,7 +2698,7 @@
       };
       setCfg(next);
       GM_setValue("twgif.config", next);
-      alert("已保存：" + next.width + "px / " + next.fps + "fps / " + next.maxSeconds + "s");
+      alert("已保存：" + next.width + "px / " + next.fps + "fps / " + next.maxSeconds + "s / GIF 体积上限 " + next.maxMB + "MB");
     });
   }
 

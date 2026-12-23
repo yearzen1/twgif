@@ -502,7 +502,7 @@ async function openMenuOn(page, selector, menuSel, itemSel, right = true) {
   assert(vids.length === 1, '并发同 URL 任务应共用一次下载，实际 ' + vids.length);
   console.log('7) 并发同 URL 下载去重: PASS');
 
-  // 8) 超过 maxMB 早停：进度超限立即 abort，不等待完整下载
+  // 8) GIF 转码超过 maxMB 早停：进度超限立即 abort，不等待完整下载
   await clearCards(page);
   await page.evaluate(() => {
     window.__twgif.clearCaches();
@@ -510,15 +510,17 @@ async function openMenuOn(page, selector, menuSel, itemSel, right = true) {
     window.__twgif.cfg.maxMB = 0.001;
   });
   const before8 = downloads.length;
-  await page.evaluate(url => window.__twgif.runVideoJob({ id: '9201', author: 'bigu', videoURL: url }), DIRECT);
-  const card8 = await waitCardDone(page, '视频超过');
+  await page.evaluate(url => window.__twgif.runGifJob({ id: '9201', author: 'bigu', videoURL: url }), DIRECT);
+  const card8 = await waitCardDone(page, 'GIF 转码视频超过');
   await page.waitForTimeout(80);
   vids = await gmVideoCalls(page);
-  assert(card8.state === 'failed' && /^保存失败：视频超过 0\.001MB 限制$/.test(card8.text), '超限提示应正确，实际: ' + card8.text);
-  assert(vids.length === 1 && vids[0].aborted === true, '进度超过 maxMB 应立即 abort 下载，实际: ' + JSON.stringify(vids));
-  assert(downloads.length === before8, '超限早停不应触发文件下载');
+  assert(card8.state === 'failed' && card8.type === 'gif' &&
+    /^生成失败：GIF 转码视频超过 0\.001MB 限制$/.test(card8.text),
+    'GIF 超限提示应正确，实际: ' + JSON.stringify(card8));
+  assert(vids.length === 1 && vids[0].aborted === true, 'GIF 进度超过 maxMB 应立即 abort 下载，实际: ' + JSON.stringify(vids));
+  assert(downloads.length === before8, 'GIF 超限早停不应触发文件下载');
   await page.evaluate(() => { window.__twgif.cfg.maxMB = 80; });
-  console.log('8) 超过 maxMB 早停 abort: PASS');
+  console.log('8) GIF 超过 maxMB 早停 abort: PASS');
 
   // 9) 解析失败不缓存：右键预解析 403 后点击仍会重试解析并报错
   await clearCards(page);

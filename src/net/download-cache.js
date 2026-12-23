@@ -11,7 +11,9 @@ const DOWNLOAD_RETRY_DELAY_MS = 350;
 const downloadEntries = new Map(); // url -> entry（进行中或已完成缓存）
 
 export function sizeLimitError() {
-  return new Error('视频超过 ' + getCfg().maxMB + 'MB 限制');
+  const err = new Error('GIF 转码视频超过 ' + getCfg().maxMB + 'MB 限制');
+  err.code = 'SIZE_LIMIT';
+  return err;
 }
 
 function makeVideoDownloadError(status) {
@@ -26,11 +28,16 @@ export function isRetryableDownloadError(err) {
 }
 
 export function isSizeLimitError(err) {
-  return !!(err && /^视频超过 /.test(String(err.message || '')));
+  return !!(err && (err.code === 'SIZE_LIMIT' ||
+    /^(?:GIF 转码)?视频超过 /.test(String(err.message || ''))));
 }
 
-function exceedsSizeLimit(loaded, total) {
-  const maxBytes = getCfg().maxMB * 1024 * 1024;
+function limitBytesFor(entry) {
+  return entry && entry.ignoreSizeLimit ? Infinity : getCfg().maxMB * 1024 * 1024;
+}
+
+function exceedsSizeLimit(loaded, total, entry) {
+  const maxBytes = limitBytesFor(entry);
   return (total > 0 && total > maxBytes) || (loaded > maxBytes);
 }
 
@@ -44,7 +51,7 @@ function gmDownloadAttempt(url, headers, onProgress, setAbort, entry) {
       if (!e || (entry && entry.aborted)) return;
       const loaded = Number(e.loaded) || 0;
       const total = Number(e.total) || 0;
-      if (exceedsSizeLimit(loaded, total)) {
+      if (exceedsSizeLimit(loaded, total, entry)) {
         if (req) req.abort(sizeLimitError());
         return;
       }
@@ -61,7 +68,7 @@ function gmDownloadAttempt(url, headers, onProgress, setAbort, entry) {
     const buf = res.response;
     if (!buf) throw new Error('视频响应为空');
     const byteLength = buf.byteLength || 0;
-    if (byteLength > getCfg().maxMB * 1024 * 1024) throw sizeLimitError();
+    if (byteLength > limitBytesFor(entry)) throw sizeLimitError();
     return buf;
   });
 }
@@ -79,7 +86,7 @@ function canUsePageFetch() {
 
 // 403 回退：在页面上下文 fetch（自带 Referer/Origin，可能命中浏览器缓存）；
 // 只在 x.com/twitter.com 或测试显式提供 __twgifPageFetch 时启用。
-async function pageFetchAttempt(url, onProgress, setAbort) {
+async function pageFetchAttempt(url, onProgress, setAbort, entry) {
   const fetchFn = typeof window.__twgifPageFetch === 'function'
     ? window.__twgifPageFetch
     : (typeof unsafeWindow !== 'undefined' && unsafeWindow.fetch
@@ -101,7 +108,7 @@ async function pageFetchAttempt(url, onProgress, setAbort) {
 
   const lenHeader = res.headers && res.headers.get ? res.headers.get('content-length') : null;
   const total = lenHeader ? Number(lenHeader) : 0;
-  if (exceedsSizeLimit(0, total)) throw sizeLimitError();
+  if (exceedsSizeLimit(0, total, entry)) throw sizeLimitError();
 
   if (res.body && typeof res.body.getReader === 'function') {
     const reader = res.body.getReader();
@@ -118,7 +125,7 @@ async function pageFetchAttempt(url, onProgress, setAbort) {
       const value = part.value;
       if (!value) continue;
       loaded += value.byteLength;
-      if (exceedsSizeLimit(loaded, total)) {
+      if (exceedsSizeLimit(loaded, total, entry)) {
         try { await reader.cancel(); } catch (e) { /* ignore */ }
         throw sizeLimitError();
       }
@@ -131,7 +138,7 @@ async function pageFetchAttempt(url, onProgress, setAbort) {
       out.set(c, off);
       off += c.byteLength;
     }
-    if (loaded > getCfg().maxMB * 1024 * 1024) throw sizeLimitError();
+    if (loaded > limitBytesFor(entry)) throw sizeLimitError();
     return out.buffer;
   }
 
@@ -141,7 +148,7 @@ async function pageFetchAttempt(url, onProgress, setAbort) {
   } catch (err) {
     throw new Error('页面下载失败');
   }
-  if (buf.byteLength > getCfg().maxMB * 1024 * 1024) throw sizeLimitError();
+  if (buf.byteLength > limitBytesFor(entry)) throw sizeLimitError();
   onProgress(buf.byteLength, buf.byteLength);
   return buf;
 }
@@ -286,6 +293,11 @@ export function abortDownloadEntry(entry, reason) {
   } catch (e) { /* ignore */ }
 }
 
+export function abortRunningDownload(url) {
+  const entry = downloadEntries.get(url);
+  if (entry && entry.status === 'running') abortDownloadEntry(entry);
+}
+
 function runDownloadEntry(entry) {
   const notify = () => {
     const total = entry.total || 0;
@@ -311,7 +323,7 @@ function runDownloadEntry(entry) {
         /^https:\/\/video(?:-s)?\.twimg\.com\//i.test(entry.url || '');
       if (pageFetchable) {
         try {
-          buf = await pageFetchAttempt(entry.url, onProgress, setAbort);
+          buf = await pageFetchAttempt(entry.url, onProgress, setAbort, entry);
         } catch (err) {
           if (entry.aborted) throw new Error('已取消');
           if (isSizeLimitError(err)) throw err;
@@ -345,7 +357,7 @@ function runDownloadEntry(entry) {
       if (!buf) throw firstErr || pageErr || new Error('视频响应为空');
       if (entry.aborted) throw new Error('已取消');
       const size = buf.byteLength || 0;
-      if (size > getCfg().maxMB * 1024 * 1024) throw sizeLimitError();
+      if (size > limitBytesFor(entry)) throw sizeLimitError();
 
       entry.status = 'done';
       entry.bytes = buf;
@@ -371,11 +383,16 @@ function runDownloadEntry(entry) {
 // 同一 URL 的并发任务 / GIF 与视频切换 / 重复右键共用一次下载
 export function startDownloadEntry(url, opts) {
   pruneDownloadCache();
+  const ignoreSizeLimit = !!(opts && opts.ignoreSizeLimit);
   const existing = downloadEntries.get(url);
   if (existing && (existing.status === 'running' || existing.status === 'done')) {
-    return existing;
+    // 进行中的任务若限制口径不同（视频落盘回退不限体积 / GIF 限体积），中止旧任务按新口径重下
+    if (existing.status === 'done' || !!existing.ignoreSizeLimit === ignoreSizeLimit) {
+      return existing;
+    }
+    abortDownloadEntry(existing);
   }
-  if (existing) evictDownloadEntry(existing);
+  if (existing && existing.status !== 'running') evictDownloadEntry(existing);
   const entry = {
     url,
     status: 'running',
@@ -384,6 +401,7 @@ export function startDownloadEntry(url, opts) {
     bytes: null,
     listeners: new Set(),
     pinned: !!(opts && opts.pinned),
+    ignoreSizeLimit,
     abortCurrent: null,
     aborted: false,
     error: null,

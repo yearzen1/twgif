@@ -259,14 +259,48 @@ const waitCard = async (page, fragment) => {
   await page.waitForTimeout(200);
   assert(downloads.length === before4, 'HLS-only 失败时不应触发下载');
 
-  // 5) 超过 maxMB 上限：保存失败、不产生下载
-  await page.evaluate(() => { window.__twgif.cfg.maxMB = 0.001; window.__gmUrls = []; window.__twgif.runVideoJob({ id: '888', author: 'biguser', videoURL: 'https://video.twimg.com/tweet_video/sample.mp4' }); });
-  const card5 = await waitCard(page, '视频超过');
-  console.log('too-big card:', JSON.stringify(card5));
-  assert(card5.type === 'video' && card5.state === 'failed' && /^保存失败：视频超过 .*MB 限制$/.test(card5.text),
-    '超限视频任务应保存失败并提示体积限制，实际: ' + card5.text);
-  await page.waitForTimeout(200);
-  assert(downloads.length === before4, '超限失败时不应触发下载');
+  // 5) 保存视频不受 maxMB 限制（GM_download 不可用时回退内存下载也不限体积）
+  await page.evaluate(() => { window.__gmUrls = []; window.__twgif.clearCaches(); window.__twgif.cfg.maxMB = 0.001; });
+  const dl5p = page.waitForEvent('download', { timeout: 30000 });
+  await page.evaluate(() => { window.__twgif.runVideoJob({ id: '888', author: 'biguser', videoURL: 'https://video.twimg.com/tweet_video/sample.mp4' }); });
+  const dl5 = await dl5p;
+  const out5 = path.join(os.tmpdir(), 'twgif-video-big.mp4');
+  await dl5.saveAs(out5);
+  const card5 = await waitCard(page, 'biguser_888.mp4');
+  console.log('over-maxMB fallback card:', JSON.stringify(card5));
+  assert(card5.type === 'video' && card5.state === 'done' && card5.text === '已保存 biguser_888.mp4',
+    '保存视频不应再受 maxMB 限制，实际: ' + card5.text);
+  assert(fs.readFileSync(out5).equals(SAMPLE_MP4), '回退内存下载保存的 mp4 应与源视频逐字节一致');
+  fs.unlinkSync(out5);
+  await page.evaluate(() => { window.__twgif.cfg.maxMB = 80; });
+
+  // 6) GM_download 直链落盘：不经过 GM_xmlhttpRequest 内存下载，不受 maxMB 限制
+  await page.evaluate(() => {
+    window.__directCalls = [];
+    window.GM_download = function (opts) {
+      window.__directCalls.push({ url: opts.url, name: opts.name, headers: opts.headers || null });
+      setTimeout(() => {
+        if (opts.onprogress) opts.onprogress({ loaded: 50, total: 100 });
+        if (opts.onload) opts.onload({});
+      }, 10);
+      return { abort() {} };
+    };
+    window.__gmUrls = [];
+    window.__twgif.clearCaches();
+    window.__twgif.cfg.maxMB = 0.001;
+    window.__twgif.runVideoJob({ id: '999', author: 'directuser', videoURL: 'https://video.twimg.com/tweet_video/sample.mp4' });
+  });
+  const card6 = await waitCard(page, 'directuser_999.mp4');
+  const direct = await page.evaluate(() => window.__directCalls.slice());
+  const gm6 = await page.evaluate(() => window.__gmUrls.slice());
+  console.log('GM_download direct:', JSON.stringify({ direct, gm6, card6 }));
+  assert(card6.type === 'video' && card6.state === 'done' && card6.text === '已保存 directuser_999.mp4',
+    'GM_download 成功时任务卡应为已保存，实际: ' + card6.text);
+  assert(direct.length === 1 && direct[0].url === 'https://video.twimg.com/tweet_video/sample.mp4' &&
+    direct[0].name === 'directuser_999.mp4' && direct[0].headers && direct[0].headers.Referer === 'https://x.com/',
+    'GM_download 应带正确 URL/文件名/Referer，实际: ' + JSON.stringify(direct));
+  assert(gm6.length === 0, 'GM_download 成功时不应再用 GM_xmlhttpRequest 下载视频，实际: ' + JSON.stringify(gm6));
+  await page.evaluate(() => { delete window.GM_download; window.__twgif.cfg.maxMB = 80; window.__twgif.clearCaches(); });
 
   await browser.close();
   server.close();

@@ -63,7 +63,7 @@ export function registerSettingsMenu() {
     if (!f || f < 2) return;
     const s = parseFloat(prompt('最长截取秒数', String(cur.maxSeconds)));
     if (!s || s <= 0) return;
-    const m = parseFloat(prompt('视频体积上限（MB）', String(cur.maxMB)));
+    const m = parseFloat(prompt('GIF 转码视频体积上限（MB，仅影响生成 GIF，保存视频不受此限制）', String(cur.maxMB)));
     if (!m || m <= 0) return;
 
     const next = {
@@ -74,6 +74,6 @@ export function registerSettingsMenu() {
     };
     setCfg(next);
     GM_setValue('twgif.config', next);
-    alert('已保存：' + next.width + 'px / ' + next.fps + 'fps / ' + next.maxSeconds + 's');
+    alert('已保存：' + next.width + 'px / ' + next.fps + 'fps / ' + next.maxSeconds + 's / GIF 体积上限 ' + next.maxMB + 'MB');
   });
 }

@@ -3,6 +3,7 @@ import { getCfg, isSaveFileEnabled, isAutoCopyEnabled } from '../config.js';
 import { videoToGif } from '../media/video-frames.js';
 import { saveBlob } from '../output/save.js';
 import { copyGifToClipboard } from '../output/clipboard.js';
+import { sizeLimitError } from '../net/download-cache.js';
 import { acquireVideoBuffer } from './video-job.js';
 import { activeJobCount } from './queue.js';
 
@@ -11,11 +12,8 @@ export async function runGifJobTask(job) {
   let objectURL = null;
   try {
     const { videoBuffer, target } = await acquireVideoBuffer(ctx, card);
-    const cfg = getCfg();
     const videoBlob = new Blob([videoBuffer], { type: 'video/mp4' });
-    if (videoBlob.size > cfg.maxMB * 1024 * 1024) {
-      throw new Error('视频超过 ' + cfg.maxMB + 'MB 限制');
-    }
+    if (videoBlob.size > getCfg().maxMB * 1024 * 1024) throw sizeLimitError();
 
     objectURL = URL.createObjectURL(videoBlob);
     const gif = await videoToGif(objectURL, (stage, done, total) => {
