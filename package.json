@@ -1,6 +1,6 @@
 {
   "name": "twgif",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "private": true,
   "description": "X 推文 GIF / 视频右键保存油猴脚本（源码在 src/，构建产物为根目录 twgif.user.js）",
   "scripts": {
