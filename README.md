@@ -38,7 +38,8 @@
 | `src/core/async.js` | `sleep`、媒体事件等待、`seekTo`、`yieldToUI` |
 | `src/api/tweet-media.js` | `tweet-result` 签名与解析、变体排序/画质估算、解析缓存、DOM 视频直链 |
 | `src/net/gm.js` | `GM_xmlhttpRequest` 封装（普通请求与可中止底层请求） |
-| `src/net/download-cache.js` | 下载缓存、页面 fetch 优先、403 重试、超限提前中止、图片下载 |
+| `src/net/direct-download.js` | `GM_download` 直链落盘封装（保存视频主路径，不占脚本内存） |
+| `src/net/download-cache.js` | 下载缓存、页面 fetch 优先、403 重试、GIF 超限提前中止、图片下载 |
 | `src/net/prefetch.js` | 右键预解析、悬停预下载、点击接管与取消 |
 | `src/media/tweet-target.js` | 推文/作者/引用推文定位 |
 | `src/media/image-source.js` | 推文图片识别、原图直链与 MIME 处理 |
@@ -50,7 +51,7 @@
 | `src/ui/quality-picker.js` | 视频画质选择面板 |
 | `src/ui/menu.js` | 右键菜单注入、新旧菜单 UI 适配、hover 探测、菜单观察器与事件监听 |
 | `src/jobs/queue.js` | 任务队列、并发上限、失败收尾与调度 |
-| `src/jobs/video-job.js` | 画质选择、视频下载、变体回退与重新解析、保存 mp4 |
+| `src/jobs/video-job.js` | 画质选择、`GM_download` 直链保存、内存下载回退、变体回退与重新解析 |
 | `src/jobs/gif-job.js` | GIF 任务：取源视频 → 转 GIF → 保存/复制 |
 | `src/jobs/image-job.js` | 图片任务：下载原图 → 保存/复制 |
 
@@ -67,14 +68,14 @@ npm run check      # 构建并做 node --check 语法检查
 - 右键 **普通视频推文** → 菜单出现原生 `复制视频地址` 等项，并在 `复制视频地址` 后注入 `保存视频`；不会注入 `保存 GIF 图片`。
 - 点击 `保存 GIF 图片` 后 X 菜单自动收起，页面底部居中显示带进度条的提示卡片：
   `正在解析…`（不定进度条）→ `正在下载视频… 42%`（真实下载百分比）→ `正在取色… 67%` → `正在生成 GIF… 74%` → 完成后隐藏进度条并显示结果；失败会显示原因。
-- 点击 `保存视频` 后走同一套解析/下载进度（`正在解析…` → `正在下载视频… 42%`），**下载完成直接保存 `<作者>_<推文ID>.mp4`**，不转码、不写剪贴板，也不受 GIF/图片的保存/复制开关影响；完成 toast 为 `已保存 <文件名>.mp4`，任务卡带 `data-job-type="video"`、`data-state="done"`，失败为 `保存失败：<原因>`。
+- 点击 `保存视频` 后显示解析/下载进度（`正在解析…` → `正在下载视频… 42%`），**通过 `GM_download` 直接流式落盘为 `<作者>_<推文ID>.mp4`**，不经过脚本内存、不受 `maxMB` 体积上限限制，不转码、不写剪贴板，也不受 GIF/图片的保存/复制开关影响；脚本管理器不支持 `GM_download` 或落盘失败时回退到内存下载（同样不限体积）。完成 toast 为 `已保存 <文件名>.mp4`，任务卡带 `data-job-type="video"`、`data-state="done"`，失败为 `保存失败：<原因>`。
 - 点击 `保存图片` 后自动收起菜单，按 `name=orig` 下载推文原图，任务卡依次显示 `正在下载图片…` → `正在处理图片…` → `已复制 <作者>_<推文ID>.<扩展名>`（默认）。默认**只写入剪贴板、不保存本地文件**，任务卡带 `data-job-type="image"`、`data-saved="skipped"`、`data-clipboard-formats="png+text"`。jpg/webp 会转成 PNG 写入原生 `image/png` 剪贴板；原生写入失败时回退 HTML data URL（`formats="html"`）。
 - 脚本菜单 → `切换保存图片文件`（默认关闭，独立于 GIF 保存开关，存 `GM_setValue('twgif.imageSave', { enabled })`）：开启后额外保存原图到浏览器下载目录，文件名 `<作者>_<推文ID>.<扩展名>`；`切换自动复制到剪贴板` 同时控制图片与 GIF 的复制。
 - **画质选择（v0.9.4）**：普通视频推文点 `保存视频` 后若解析出多个 `video/mp4` 变体，会弹出居中的画质面板：最高画质置顶并标记，每项显示 `分辨率 · 码率 · 预计约 X MB / 体积未知`（按 `bitrate × duration_millis` 估算，并非真实文件大小），支持点击遮罩/取消按钮/Esc 关闭；GIF 推文或只有单一变体时不弹窗直接下载。预取仍会提前下载最高画质，选择最高画质可命中缓存，选择其他档位则下载对应变体。
 - **默认视频画质（v0.9.5）**：脚本菜单 → `设置默认视频画质` 可选 `每次询问`（默认，弹窗）/ `最高画质` / `1080p` / `720p` / `480p` / `最低画质`，持久化到 `GM_setValue('twgif.videoQuality')`。设置固定档位后普通视频点 `保存视频` 不再弹窗，直接按默认档位下载；分辨率档选择「不高于该档的最高码率变体」（如选 720p 优先 720p，否则选更低档，若全部高于目标则退回最低码率）。
 - **视频卡片解析（v0.9.5）**：部分带外链卡片的视频推文（`tweet-result` 返回 `card.binding_values.unified_card`、`mediaDetails` 为空）现在会从 `unified_card.string_value` 的 `media_entities[*].video_info` 提取 `video/mp4` 变体，与普通视频一样参与画质选择、预取和保存，修复这类推文点 `保存视频` 提示 `这条推文没有视频/GIF`。
-- **预取与缓存（v0.9.2）**：右键视频时若拿不到 DOM 直链（普通视频推文），后台立即预解析 `tweet-result`（小 JSON）；鼠标移到 `保存 GIF 图片` / `保存视频` 上时提前下载 mp4，点击后直接接管同一个进行中的请求，不重复发起接口/下载请求。同一 URL 的下载结果保留 60 秒（最多 3 条、总计约 32MB），同推文再次保存或 GIF/视频切换可直接复用；未点击就关闭菜单（Esc、点空白、选原生项、滚动）会中止未接管的悬停预下载，不弹提示也不缓存。
-- **403 处理**：下载地址返回 403 时先带 `Referer: https://x.com/` 重试一次；仍失败则在 x.com 页面上下文 `fetch`（`video.twimg.com` 允许跨域，且可能命中页面已缓存视频）；再失败则按变体/重新解析回退。预取阶段失败静默丢弃、不缓存，点击保存时会重新尝试。下载进度一旦超过 `maxMB` 会立即 abort 并提示 `视频超过 XMB 限制`，不再等完整文件下完。
+- **预取与缓存（v0.9.2）**：右键视频时若拿不到 DOM 直链（普通视频推文），后台立即预解析 `tweet-result`（小 JSON）；鼠标移到 `保存 GIF 图片` 上时提前下载 mp4，点击后直接接管同一个进行中的请求，不重复发起接口/下载请求；`保存视频` 悬停不预取到内存，点击后走 `GM_download` 直链落盘。同一 URL 的下载结果保留 60 秒（最多 3 条、总计约 32MB），GIF 转码和内存下载回退可直接复用；保存视频点击时若命中同 URL 的进行中预取会先中止它，再走 `GM_download` 落盘避免重复拉流；未点击就关闭菜单（Esc、点空白、选原生项、滚动）会中止未接管的悬停预下载，不弹提示也不缓存。
+- **403 处理**：下载地址返回 403 时先带 `Referer: https://x.com/` 重试一次；仍失败则在 x.com 页面上下文 `fetch`（`video.twimg.com` 允许跨域，且可能命中页面已缓存视频）；再失败则按变体/重新解析回退。预取阶段失败静默丢弃、不缓存，点击保存时会重新尝试。GIF 转码路径下载进度一旦超过 `maxMB` 会立即 abort 并提示 `GIF 转码视频超过 XMB 限制`，不再等完整文件下完；保存视频走 `GM_download` 落盘，不受该上限约束。
 - **`tweet-result` 签名（v0.9.3）**：2026-12-19 起 X 要求 `cdn.syndication.twimg.com/tweet-result` 附带由推文 ID 派生的动态签名参数和 `Origin: https://platform.twitter.com`，否则一律返回 `403 {"error":"Forbidden."}`。脚本现在按 react-tweet PR #229 的 `getSignature(id)` 生成参数并附带该请求头，修复普通视频「保存视频」的 `推文接口返回 403`。
 - 默认只进剪贴板、**不保存文件**：完成后显示 `已复制 <作者>_<推文ID>.gif`，任务卡带 `data-saved="skipped"`。
 - 支持最多 **2 个任务同时生成**，第 3 个起进入队列并显示 `排队中 · 前面还有 N 个任务`（队列上限 10）；每个任务一张独立卡片，在底部自下而上堆叠，完成后淡出移除。
@@ -94,7 +95,7 @@ npm run check      # 构建并做 node --check 语法检查
   - 宽度：默认 `480` px（建议 320–720）
   - 帧率：默认 `12` fps（建议 8–20）
   - 最长秒数：默认 `10` s
-  - 视频体积上限：默认 `80` MB
+  - GIF 转码视频体积上限：默认 `80` MB（上限 500 MB，仅约束生成 GIF 时读入内存的视频；`保存视频` 不受此限制）
 
 ## 自动复制到剪贴板
 
@@ -205,7 +206,7 @@ GIF 生成完成后，脚本用 `navigator.clipboard.write()` 一次写入两种
 下载阶段优化（v0.9.2）：
 - **右键预解析 + 悬停预下载**：无直链推文在右键时即发出 `tweet-result` 请求，悬停保存项即开始下载 mp4；点击时接管同一个请求，解析与下载等待被菜单交互时间隐藏。关闭菜单未点击会中止未接管请求。
 - **请求去重缓存**：解析结果缓存 5 分钟（最多 20 条，失败不缓存）；下载结果缓存 60 秒（最多 3 条、约 32MB），同 URL 并发任务共用一次下载，GIF 与视频复用同一缓冲；重复保存同一推文不再产生网络请求。
-- **超限早停**：`onprogress` 发现总长/已下载量超过 `maxMB` 立即 `abort()`，提示文案保持 `视频超过 XMB 限制`。
+- **GIF 超限早停**：`onprogress` 发现总长/已下载量超过 `maxMB` 立即 `abort()`，提示文案为 `GIF 转码视频超过 XMB 限制`；保存视频改用 `GM_download` 后不再受该限制。
 - **页面 fetch 优先（v0.9.6）**：在 x.com / twitter.com 页面（或测试显式提供 `__twgifPageFetch`）下载 `video.twimg.com` 时，优先走页面上下文流式 `fetch`（`unsafeWindow.fetch`，脚本声明 `@grant unsafeWindow`）：走浏览器网络栈/连接复用，可能命中页面已播放视频的浏览器缓存；支持进度回调、`AbortController` 中止和 `maxMB` 超限早停。失败（CORS/CSP/网络/4xx/5xx）自动回退 `GM_xmlhttpRequest`。
 - **403 回退链**：页面 fetch 失败 → `GM_xmlhttpRequest` → 若 403/429/5xx 则 350ms 后带 `Referer: https://x.com/` 重试一次 → 失败则换低码率变体 / 重新解析一次；预取失败不缓存、不提示，点击时重新走完整回退。
 - **为什么没启用 Range 并发分片**：用 `node dev/download-bench.cjs --range` 对 26KB–11.2MB 的 8 个真实 `video.twimg.com` 样本实测，测试代理下 4 路 Range 并发并未优于单连接（代理抖动、连接建立耗时、部分分片超时），反而可能更慢，因此不默认启用；单连接下载仍是主路径。
@@ -223,7 +224,7 @@ GIF 生成完成后，脚本用 `navigator.clipboard.write()` 一次写入两种
 - x.com 的右键菜单是延迟水合的，页面刚打开立刻右键可能 X 还没挂上菜单；稍等再右键即可。
 - 只支持公开推文；私密/受保护推文接口返回 4xx，toast 会显示失败原因。
 - `保存视频` 只支持 `video/mp4` 变体；长视频如果只提供 HLS（m3u8）变体，会提示 `保存失败：这条推文没有视频/GIF`，本期不做 m3u8 分片合并。
-- `保存视频` 始终直接下载 `.mp4`，不受 GIF 的 `切换保存 GIF 文件` / `切换自动复制到剪贴板` 开关影响，也不会把视频写入剪贴板；同样受 `设置 GIF 参数` 里的 `视频体积上限`（默认 80MB）约束。
+- `保存视频` 始终直接下载 `.mp4`，不受 GIF 的 `切换保存 GIF 文件` / `切换自动复制到剪贴板` 开关影响，也不会把视频写入剪贴板；主路径用 `GM_download` 直接写盘，不受 `设置 GIF 参数` 里的体积上限约束（该上限仅用于 GIF 转码）。脚本管理器不支持 `GM_download` 或落盘失败时回退到内存下载，大文件可能占用较多内存。
 - 普通视频推文的 `<video>` 是 MSE `blob:`，需要请求 `tweet-result` 解析最高码率 mp4；GIF 推文的 `保存视频` 保存的是 X 源 `tweet_video/*.mp4`，分辨率通常较小。
 - GIF 体积随宽度/帧率/时长增长；10 秒 480px/12fps 约 3–8MB，发微信可降到 320px/8fps。
 - 只截取视频开头 `maxSeconds` 秒，暂不支持选择起始时间。
@@ -233,14 +234,14 @@ GIF 生成完成后，脚本用 `navigator.clipboard.write()` 一次写入两种
 - `切换自动复制到剪贴板` 同时作用于 GIF 和图片；`切换保存 GIF 文件` 与 `切换保存图片文件` 是两个独立开关，默认都关闭。
 - 双格式写入依赖 `navigator.clipboard.write`；生成完成时若标签页失焦被浏览器拒绝，会回退成只写 HTML（没有纯文本），微信仍可粘贴动图。
 - X 大幅改版菜单 DOM（不再用 `role="menu"` / `role="menuitem"` / “复制 GIF 地址”“复制视频地址”字样）时需要调整 `enhanceMenus`；普通视频菜单有“第一个原生项”兜底，GIF 菜单没有文案锚点则不会注入 GIF 项。
-- 并发最多 2 个任务，每个视频仍受 `maxMB` 上限约束，峰值内存约为单任务的 2 倍（mp4 buffer + Blob + 帧缓冲）；两个任务同时编码会互相抢 CPU，单任务完成时间变长。
+- 并发最多 2 个任务：GIF 任务的视频仍受 `maxMB` 上限约束，峰值内存约为单任务的 2 倍（mp4 buffer + Blob + 帧缓冲）；保存视频走 `GM_download` 不占脚本视频内存；两个任务同时编码会互相抢 CPU，单任务完成时间变长。
 - 开启保存文件后，两个任务几乎同时完成时会连续触发两次浏览器下载，Chrome 可能弹出「是否允许此网站下载多个文件」，需要手动允许；脚本已把两次下载间隔拉开 400ms。默认不保存文件时不会触发下载。
 - 队列上限 10，超出会提示「任务队列已满」；排队中的任务仍持有右键时 `video` 的 DOM 引用，若推文已滚出虚拟列表会退回右键时的 `videoURL` 快照。
-- 预取会产生提前请求：右键无直链视频会先发一次 `tweet-result` JSON 请求；悬停保存菜单项会开始下载 mp4。未点击关闭菜单会尝试 `abort()`；若当前脚本管理器的 `GM_xmlhttpRequest` 不返回可中止句柄，则忽略结果并释放引用。
-- 下载缓存上限：最多 3 条、约 32MB、TTL 60 秒；大视频预取完成后在过期/淘汰前会占用对应内存。解析缓存 TTL 5 分钟（最多 20 条）。
+- 预取会产生提前请求：右键无直链视频会先发一次 `tweet-result` JSON 请求；悬停 `保存 GIF 图片` 会开始下载 mp4（悬停 `保存视频` 不预取）。未点击关闭菜单会尝试 `abort()`；若当前脚本管理器的 `GM_xmlhttpRequest` 不返回可中止句柄，则忽略结果并释放引用。
+- 下载缓存上限：最多 3 条、约 32MB、TTL 60 秒；GIF/预取/回退路径的大视频在过期/淘汰前会占用对应内存，保存视频主路径 `GM_download` 不进入该缓存。解析缓存 TTL 5 分钟（最多 20 条）。
 - 页面上下文 `fetch` 回退仅在 x.com / twitter.com 域名启用（依赖 `video.twimg.com` 的 `access-control-allow-origin: *`）；若被 X 的 CSP 或网络环境拦截，会继续回退到变体/接口重新解析，全部失败时保持原错误提示。
 - `tweet-result` 依赖动态签名和 `Origin: https://platform.twitter.com`；若 Tampermonkey 关闭了「Allow HTTP headers to be modified by scripts」或 X 再次修改签名规则，普通视频的 `保存视频` 仍可能提示 `推文接口返回 403`。
-- 画质面板里的预计体积由 `bitrate × duration_millis` 估算，实际 mp4 是 VBR，可能与真实体积相差 10%–30%；真实 `maxMB` 限制仍以下载进度/实际字节为准。
+- 画质面板里的预计体积由 `bitrate × duration_millis` 估算，实际 mp4 是 VBR，可能与真实体积相差 10%–30%；GIF 转码的真实 `maxMB` 限制仍以下载进度/实际字节为准，保存视频不受限制。
 
 ## 本地验证
 
@@ -287,7 +288,8 @@ node dev/video-test.cjs
 #    → 原生文案无法识别时兜底克隆第一个原生项；重开不重复注入
 #    → 普通视频保存：tweet-result 选最高码率 mp4 → 下载 作者_ID.mp4，字节与源 mp4 一致，不转码、不写剪贴板、不受保存开关影响
 #    → GIF 推文菜单 3 项；保存视频走 DOM 直链，只请求一次视频 URL，下载 .mp4
-#    → 仅 HLS 变体 / 超过 maxMB → 保存失败提示且不产生下载
+#    → 仅 HLS 变体 → 保存失败提示且不产生下载
+#    → 保存视频不受 maxMB 限制：GM_download 直链落盘只调一次 GM_download、不走 GM_xmlhttpRequest；无 GM_download 时回退内存下载仍成功
 
 # 3d. 旧版紧凑菜单 / 新版菜单双 UI 适配测试
 node dev/ui-test.cjs
@@ -306,7 +308,7 @@ node dev/prefetch-test.cjs
 #    → 未点击关闭菜单（Escape）中止预下载、不建任务、不弹提示、不留缓存
 #    → 页面 fetch 优先成功（不发 GM 下载）；页面 fetch 403 → GM → 带 Referer 重试成功；预取失败不缓存，点击重新下载成功
 #    → 下载缓存复用（第二次 0 请求）、并发同 URL 只下载一次、LRU 上限 3 条
-#    → 进度超过 maxMB 立即 abort；解析失败不缓存并在点击时重试
+#    → GIF 任务进度超过 maxMB 立即 abort；解析失败不缓存并在点击时重试
 #    → unified_card 视频卡片（mediaDetails 为空、变体在 card.binding_values.unified_card）解析与画质面板
 
 # 4. 转码耗时基准（同一视频预热后跑 3 次，校验 SHA-256 与 v0.3.0 一致）
